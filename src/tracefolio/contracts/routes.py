@@ -39,6 +39,7 @@ class SourceRoute(StrictModel):
     ref: str | None = None
     include_paths: list[str] = Field(default_factory=lambda: ["README.md"])
     exclude_paths: list[str] = Field(default_factory=list)
+    measurement_paths: list[str] = Field(default_factory=list)
     work_units: list[WorkUnit] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -55,7 +56,7 @@ class SourceRoute(StrictModel):
         ids = [w.work_id for w in self.work_units]
         if len(ids) != len(set(ids)):
             raise ValueError("Duplicate work unit")
-        for pattern in self.include_paths + self.exclude_paths + [
+        for pattern in self.include_paths + self.exclude_paths + self.measurement_paths + [
             g for w in self.work_units for g in w.include_paths
         ]:
             if (not pattern or pattern.startswith(("/", "\\")) or "\\" in pattern

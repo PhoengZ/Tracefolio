@@ -9,6 +9,7 @@ from ..privacy import mandatory_allowed, path_allowed, resolve_allowed_path, san
 from ..semantic import semantic_outline_payload
 from .base import ContextRequest, SourceRequest, coverage, digest, evidence
 from .notebooks import normalize_text
+from .pdfs import is_document_artifact
 
 
 def _directory_mtime_bounds(root: str, paths) -> tuple[str | None, str | None, str | None]:
@@ -29,12 +30,14 @@ def _directory_mtime_bounds(root: str, paths) -> tuple[str | None, str | None, s
 class LocalDirectoryProvider:
     def _read(self, req, path, remaining=None):
         target = resolve_allowed_path(Path(req.locator), path)
-        limit = req.limits.max_notebook_bytes if path.endswith(".ipynb") else req.limits.max_text_file_bytes
+        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
+                 else req.limits.max_text_file_bytes)
         try:
             before = target.stat()
             if remaining is not None and before.st_size > remaining:
                 raise TracefolioError("source_byte_budget", exit_code=3)
-            allow_outline = req.source.collection_mode == "snapshot" and not path.endswith(".ipynb")
+            allow_outline = (req.source.collection_mode == "snapshot"
+                             and not is_document_artifact(path))
             if before.st_size > limit and not allow_outline:
                 raise TracefolioError("content_budget", exit_code=3)
             read_cap = before.st_size if allow_outline else limit

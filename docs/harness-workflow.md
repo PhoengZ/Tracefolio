@@ -38,11 +38,75 @@ Only when the user explicitly asks to discover public GitHub repositories owned 
    - Add approved repositories as `github_public` routes in the external private public-registry JSON (with env bindings in `bindings.local.json`), keeping collaborative attribution honest per [docs/authorship-workflow.md](authorship-workflow.md).
    - For any discovered repository the user explicitly wants to **ignore permanently**, register a disabled entry (`"enabled": false`) in the private registry (never hardcode personal repository names in tracked files in `tracfolio`). Disabled routes are never resolved, collected, or summarized in future runs.
 
+## Dynamic In-Repo Measurement Discovery (Extraction Rubric)
+
+Real software and AI projects store evaluation outcomes across many human-readable artifacts rather than a single rigid import format. Tracefolio collectors dynamically classify qualifying non-code report files (and any paths matched by optional `measurement_paths` on a source route) as `evidence_type: "measurement"` while keeping source code, fixtures, and saved notebook outputs as `evidence_type: "code"`. Every LLM-extracted metric remains `review_status: "unreviewed"` until human confirmation via `tracefolio review apply --feedback`.
+
+### 1. Artifact Discovery Map (where to look)
+
+Check `semantic_map` and `evidence` records (especially those tagged `evidence_type: "measurement"` or `normalization: "pdf-text-v1"`) across human-readable formats:
+
+- **Markdown / prose experiment & benchmark reports:** `docs/experiment*.md`, `docs/benchmark*.md`, `docs/execution-report*.md`, `evals/**/report*.md`, `docs/adr/*` (only when citing an executed run), `.txt`, `.rst`, `.adoc`, `.log`.
+- **PDF & academic/technical reports:** `.pdf` reports/papers/ablation summaries normalized via `pdf-text-v1`, plus LaTeX result sections (`sections/*eval*.tex`, `sections/*result*.tex`, `appendices/*ablation*.tex`).
+- **Structured evaluation & load-test outputs:** `evals/**/summary.json`, `reports/**/*.json`, `benchmarks/**/*.csv`, `.tsv`, `.jsonl`, `.yaml`, `.html`, `load-tests/**/*summary*.json`.
+- **Explicit route hints:** any relative glob configured in `measurement_paths` on a `SourceRoute`.
+- **Non-qualifying files (NEVER extract `Claim.metric` from these):** source code implementing evaluators/metrics (`evaluation.py`, `judge.ts`, `metrics.ts`), synthetic test fixtures or golden dataset inputs, hyperparameter configs, saved notebook outputs, or unexecuted scripts.
+- **External/binary artifacts outside repo scope (e.g., Langfuse/Databricks dashboards, slide decks, scanned image-only PDFs):** report the gap honestly in `unknowns` so the owner can confirm outcomes separately (for example via `measured_outcomes` in `resumes/profile.yaml`).
+
+### 2. Two-Stage Intent Classification Gate (classify BEFORE extracting)
+
+Before emitting any `Claim.metric`, classify each candidate passage/table into one of two intents:
+
+- **`EXECUTED_RESULT` (eligible):** Explicitly reports an **already executed** evaluation with subject, dataset/sample size, evaluation method, and observed value.
+  - *Phrasing cues:* `"Recorded YYYY-MM-DD"`, `"Evaluated on N=100"`, `"Observed pass rate"`, `"Measured p95 latency across 1,000 requests"`, `"Comparison: Baseline vs Variant B"`, or actual run-output tables.
+- **`NON_QUALIFYING` (MUST ABSTAIN — set `metric: null`):**
+  - *Targets / SLAs / Requirements:* `"aims for >= 90%"`, `"acceptance threshold >= 0.85"`, `"target p95 <= 1200ms"`, `"expected recall"`.
+  - *Incomplete / Unjudged Runs:* `"LLM judging not done"`, `"run cancelled"`, `"preliminary code-only check"`, `"pending held-out validation"`.
+  - *Code / Fixtures / Unit-Test Prose:* threshold constants in code, dataset/fixture counts, or unit-test counts in PR/MR prose (e.g., `"320 unit tests passed"` is test-suite status, not a system evaluation metric).
+
+### 3. Contrastive Few-Shot Examples (synthetic)
+
+**Example A — Correct Extraction (`EXECUTED_RESULT`):**
+- *Evidence (`e4`, `evidence_type: "measurement"`, `docs/experiment-v2.md`):* `"Recorded 2026-10-12. Evaluated query router on golden_v2 (100 questions, LLM-judged). Answerable pass rate: 82.0% (64/78); no-data abstention: 68.2% (15/22). Limit: single web client, not production traffic."`
+- *Correct Proposal Claim:*
+  ```json
+  {
+    "claim_id": "router-golden-v2-pass-rate",
+    "statement": "On golden_v2 (100 questions, LLM-judged, single web client), the query router recorded an 82.0% pass rate on answerable rows (64/78) and 68.2% on no-data rows (15/22).",
+    "status": "observed",
+    "evidence_refs": ["e4"],
+    "metric": {
+      "value": "82.0",
+      "unit": "percent",
+      "scope": "golden_v2 answerable pass rate (64/78 of 100 questions, LLM-judged, single web client)",
+      "evidence_refs": ["e4"]
+    }
+  }
+  ```
+- *Required companion note in `unknowns`:* `"Measured on a single web client against golden_v2 rather than live production traffic."`
+
+**Example B — Anti-Example (`TARGET / THRESHOLD` — MUST ABSTAIN):**
+- *Evidence (`docs/eval-spec.md`):* `"Acceptance policy requires precision >= 0.90, recall >= 0.85, and p95 latency <= 1200ms on the held-out set."`
+- *Wrong:* Emitting `metric: {"value": "0.90", "unit": "precision", ...}`.
+- *Critique & Correct Behavior:* These are target thresholds, not executed measurements. Leave `metric: null` and note in `unknowns` that acceptance thresholds are defined without executed run outputs.
+
+**Example C — Anti-Example (`INCOMPLETE RUN` or `UNIT-TEST COUNT` — MUST ABSTAIN):**
+- *Evidence (`docs/exp2-progress.md` / `docs/mr.md`):* `"100 rows exported; LLM judging not done yet. Code-only keyword match = 84.0% (not judged)."`, or `"Unit suite: 320 passed, 0 failed."`
+- *Wrong:* Reporting `84.0%` as final pass rate or `320` as an evaluation outcome metric.
+- *Critique & Correct Behavior:* Abstain (`metric: null`). Record the incomplete run status or test-suite note honestly in `unknowns` without promoting it to a measured outcome.
+
+### 4. Grounding & Abstention Checklist (mandatory before emitting `Claim.metric`)
+
+1. At least one referenced evidence record has `evidence_type` in `{"measurement", "user_note"}`.
+2. The passage unambiguously describes an **executed** run (not a target, SLA, planned experiment, fixture, or unjudged run).
+3. `metric.scope` states the dataset/sample size, slice, evaluation method, and context/date when present; limits and caveats are preserved in `work.unknowns`.
+4. When uncertain or incomplete, **abstain** (`metric: null`) and explain the gap in `unknowns`. Never mark `review_status: "user_reviewed"` in an LLM proposal.
+
 ## Token-efficient incremental analysis
 
 Reuse existing summaries and inspect pending evidence only. Use compact packet aliases for references and wildcard accounting instead of copying long hashes into every proposal. Cite representative sufficient evidence in claims and provenance, not every history record. Detect duplicate patch operations before interpreting compact-format records as new behavior; matching filenames or commit messages alone do not establish duplication. Preserve stable work IDs and unchanged semantic content. Summaries should expose coverage and unknowns, not dump raw packets or historical diffs into the user response. Do not claim a token-saving percentage without an actual measurement.
 
-Example proposal shape (replace all synthetic IDs and references with values from a real packet):
+Example proposal shape (replace all synthetic IDs and references with values from a real packet; omit `metric` when no qualifying executed measurement exists):
 
 ```json
 {
@@ -53,31 +117,45 @@ Example proposal shape (replace all synthetic IDs and references with values fro
   "project_id": "demo",
   "base_generation_id": null,
   "collection_revision": 1,
-  "project_summary": "An experimental checkpoint implementation.",
+  "project_summary": "An experimental checkpoint implementation with a recorded synthetic benchmark.",
   "work_updates": [{
     "work_id": "checkpoint-handling",
     "title": "Checkpoint handling",
     "actions": ["Added checkpoint persistence and retry handling."],
-    "skills": [{"name": "Python", "evidence_refs": ["ev-example"]}],
-    "claims": [{
-      "claim_id": "checkpoint-code",
-      "statement": "The source contains checkpoint persistence and retry handling.",
-      "status": "observed",
-      "evidence_refs": ["ev-example"]
-    }],
+    "skills": [{"name": "Python", "evidence_refs": ["e1"]}],
+    "claims": [
+      {
+        "claim_id": "checkpoint-code",
+        "statement": "The source contains checkpoint persistence and retry handling.",
+        "status": "observed",
+        "evidence_refs": ["e1"]
+      },
+      {
+        "claim_id": "checkpoint-retry-benchmark",
+        "statement": "A recorded synthetic fault-injection report measured 96.0% recovery across 50 simulated crashes.",
+        "status": "observed",
+        "evidence_refs": ["e2"],
+        "metric": {
+          "value": "96.0",
+          "unit": "percent",
+          "scope": "synthetic crash-recovery rate (48/50 simulated faults, local harness)",
+          "evidence_refs": ["e2"]
+        }
+      }
+    ],
     "contribution": "unverified",
     "implementation_status": "implemented",
     "analysis_status": "ready",
     "review_status": "unreviewed",
-    "unknowns": ["Production use and measured impact are not established."],
-    "provenance": {"evidence_refs": ["ev-example"]}
+    "unknowns": ["Production use and live runtime reliability beyond the 50-fault synthetic harness are not established."],
+    "provenance": {"evidence_refs": ["e1", "e2"]}
   }],
-  "analyzed_evidence_ids": ["ev-example"],
+  "analyzed_evidence_ids": ["e1", "e2"],
   "excluded_evidence": []
 }
 ```
 
-`observed` describes direct evidence; `inferred` states a bounded interpretation; `user_asserted` requires explicit user-note evidence; `needs_review` stays unresolved. Metrics require measurement/user-note evidence with a value, unit, scope, period when known, and references. Collectors default to code evidence; Phase 1 does not include a measurement/user-note import command. Do not relabel code records to bypass validation. Deployment and ownership checks also require their supporting evidence/identities. Unknown author identity stays unverified even for a public repository owned by the user.
+`observed` describes direct evidence; `inferred` states a bounded interpretation; `user_asserted` requires explicit user-note evidence; `needs_review` stays unresolved. Metrics require qualifying `measurement` or `user_note` evidence with a numeric string value, unit, scope, period when known, and references. Do not relabel code records to bypass validation. Deployment and ownership checks also require their supporting evidence/identities. Unknown author identity stays unverified even for a public repository owned by the user.
 
 Compare Git author email with the configured private author identities, not the committer, display name or repository owner. Empty/unmatched identities mean these are repository-behavior summaries, not sole personal contributions; keep contribution unverified and do not print raw names/emails. Report actual evaluation outcomes only from qualifying evidence with scope and applicable model/dataset/method/context. Metric definitions, fixture numbers, benchmark targets, hyperparameters and anecdotes do not prove results. Saved notebook outputs remain excluded, and unavailable/out-of-scope measurement artifacts remain explicit gaps.
 

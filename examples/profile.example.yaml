@@ -53,6 +53,25 @@ projects_meta:
     url: https://github.com/janedoe/example-service
     manual_highlights: []
 
+# Optional structured architectural pivots / engineering trade-offs (owner-confirmed)
+architectural_decisions:
+  - project_id: demo-ingestion
+    from_approach: "Graph-backed retrieval over open-ended LLM entity extraction"
+    observed_limitation: "Entity and relationship cardinality grew rapidly across diverse documents, creating ontology drift and a human-verification bottleneck."
+    pivoted_to: "Closed-taxonomy relational indexing with deterministic SQL/MCP query tools"
+    rationale: "Preserves verifiable citations, deterministic query behavior, and maintainable schema quality."
+
+# Optional owner-verified measured outcomes (from repo reports, PDFs, or external tools like Langfuse/CI)
+measured_outcomes:
+  - project_id: demo-ingestion
+    benchmark: "synthetic_golden_v2 (100 questions)"
+    metric: "Answerable pass rate"
+    value: "82.0%"
+    scope: "78 answerable rows, LLM-judged"
+    date: "2026-10"
+    caveat: "Evaluated on a single web client; not live production traffic."
+    source: "user_confirmed_report"
+
 skills_baseline:
   ai_and_agents:
     - Multi-Agent Systems

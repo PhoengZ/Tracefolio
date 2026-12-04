@@ -24,7 +24,7 @@ class EvidenceRecord(Artifact):
     evidence_type: Literal["code", "measurement", "deployment", "user_note"] = "code"
     completeness: Literal["complete", "partial", "unavailable"] = "complete"
     redactions: list[str] = Field(default_factory=list)
-    normalization: Literal["notebook-source-v1"] | None = None
+    normalization: Literal["notebook-source-v1", "pdf-text-v1"] | None = None
     cells: list[CellProvenance] = Field(default_factory=list)
 
 

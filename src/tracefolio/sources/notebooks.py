@@ -3,6 +3,7 @@ import json
 from dataclasses import dataclass
 
 from ..errors import TracefolioError
+from .pdfs import is_pdf, normalize_pdf
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,8 @@ def normalize_notebook(raw_json: str) -> NotebookSource:
 
 
 def normalize_text(raw: bytes, path: str, limits) -> tuple[str, dict]:
+    if is_pdf(path):
+        return normalize_pdf(raw, limits)
     is_notebook = path.lower().endswith(".ipynb")
     maximum = limits.max_notebook_bytes if is_notebook else limits.max_text_file_bytes
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")) and not raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):

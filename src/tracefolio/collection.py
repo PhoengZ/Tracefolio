@@ -20,6 +20,8 @@ def source_fingerprint(config, project, source, *, include_default_mode=True):
     src_data = source.model_dump()
     if not include_default_mode and src_data.get("collection_mode") == "commits":
         src_data.pop("collection_mode", None)
+    if not src_data.get("measurement_paths"):
+        src_data.pop("measurement_paths", None)
     payload = {"source": src_data, "project_context": project.context,
                "locator": config.locators[(project.project_id, source.source_id)],
                "authors": sorted(config.author_emails), "privacy": config.policy.epoch}
@@ -30,10 +32,11 @@ def source_fingerprint(config, project, source, *, include_default_mode=True):
 
 def project_fingerprint(config, project, *, include_default_mode=True):
     proj_data = project.model_dump()
-    if not include_default_mode:
-        for src in proj_data.get("sources", []):
-            if src.get("collection_mode") == "commits":
-                src.pop("collection_mode", None)
+    for src in proj_data.get("sources", []):
+        if not include_default_mode and src.get("collection_mode") == "commits":
+            src.pop("collection_mode", None)
+        if not src.get("measurement_paths"):
+            src.pop("measurement_paths", None)
     return digest({"project": proj_data,
                    "sources": [source_fingerprint(config, project, s,
                                                   include_default_mode=include_default_mode)

@@ -1015,6 +1015,24 @@
             }))
           : [];
 
+        const rawMetrics = Array.isArray(raw.metrics)
+          ? raw.metrics.filter(isPlainObject).map((m) => ({
+              claim_id: String(m.claim_id || ""),
+              value: String(m.value ?? ""),
+              unit: String(m.unit || ""),
+              scope: String(m.scope || ""),
+              status: String(m.status || "observed")
+            })).filter((m) => m.value && m.unit)
+          : claims
+              .filter((c) => c.metric && c.metric.value !== undefined && c.metric.unit)
+              .map((c) => ({
+                claim_id: c.claim_id,
+                value: String(c.metric.value),
+                unit: String(c.metric.unit),
+                scope: String(c.metric.scope || ""),
+                status: c.status
+              }));
+
         const provenance = isPlainObject(raw.provenance)
           ? {
               source_ids: normalizeStringArray(raw.provenance.source_ids),
@@ -1036,6 +1054,7 @@
           actions: normalizeStringArray(raw.actions),
           skills: skills,
           claims: claims,
+          metrics: rawMetrics,
           contribution: typeof raw.contribution === "string" ? raw.contribution : "unverified",
           implementation_status: typeof raw.implementation_status === "string" ? raw.implementation_status : "unknown",
           analysis_status: typeof raw.analysis_status === "string" ? raw.analysis_status : "partial",
@@ -2219,6 +2238,26 @@
           card.appendChild(sec);
         }
 
+        // Metrics (from brief JSON or full claims)
+        if (Array.isArray(work.metrics) && work.metrics.length > 0) {
+          const sec = document.createElement("div");
+          sec.className = "section-block";
+          const lbl = document.createElement("div");
+          lbl.className = "section-label";
+          lbl.textContent = "Measured Outcomes (" + work.metrics.length + ")";
+          const wrap = document.createElement("div");
+          wrap.style.display = "flex";
+          wrap.style.flexWrap = "wrap";
+          wrap.style.gap = "6px";
+          for (const m of work.metrics) {
+            const label = m.value + " " + m.unit + (m.scope ? " — " + m.scope : "");
+            wrap.appendChild(makePill(label, "ok"));
+          }
+          sec.appendChild(lbl);
+          sec.appendChild(wrap);
+          card.appendChild(sec);
+        }
+
         // Unknowns
         if (work.unknowns.length > 0) {
           const box = document.createElement("div");
@@ -2272,6 +2311,11 @@
                   ? "ok"
                   : (cAudit.support_verdict === "other_authored_only" ? "danger" : "warn");
                 top.appendChild(makePill("audit: " + cAudit.support_verdict, cClass));
+              }
+              if (c.metric && c.metric.value !== undefined && c.metric.unit) {
+                const mText = String(c.metric.value) + " " + String(c.metric.unit)
+                  + (c.metric.scope ? " (" + String(c.metric.scope) + ")" : "");
+                top.appendChild(makePill("metric: " + mText, "ok"));
               }
               const stmt = document.createElement("div");
               stmt.textContent = c.statement;

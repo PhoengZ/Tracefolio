@@ -1,12 +1,64 @@
+from __future__ import annotations
+
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
-from typing import Protocol
+from pathlib import PurePosixPath
+from typing import Literal, Protocol
 
 from ..contracts.common import Coverage, SourceCoverage
 from ..contracts.evidence import CollectionResult, ContextResult, EvidenceRecord, SourceCursor
 from ..contracts.routes import Limits, SourceRoute
-from ..privacy import PrivacyPolicy, sanitize_text
+from ..privacy import PrivacyPolicy, _match, sanitize_text
+
+_CODE_SUFFIXES = frozenset({
+    ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".go", ".java", ".kt", ".kts", ".rs", ".c", ".h", ".cpp", ".hpp", ".cc",
+    ".cs", ".rb", ".php", ".swift", ".scala", ".r", ".sh", ".bash", ".zsh",
+    ".ps1", ".bat", ".cmd", ".sql", ".proto", ".graphql", ".gql", ".ipynb",
+    ".toml", ".ini", ".cfg", ".conf", ".lock", ".css", ".scss", ".less",
+    ".vue", ".svelte", ".tf", ".hcl",
+})
+
+_MEASUREMENT_PATH_RE = re.compile(
+    r"(?:^|[/_.-])(?:experiment|experiments|benchmark|benchmarks|eval|evals|"
+    r"evaluation|report|reports|execution-report|metric|metrics|ablation|"
+    r"result|results|score|scores|load[-_]?test|perf|performance|summary)"
+    r"(?:$|[/_.-])",
+    re.IGNORECASE,
+)
+
+_MEASUREMENT_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"\b\d+(?:\.\d+)?\s*%"
+    r"|\b\d+(?:\.\d+)?\s*(?:ms|sec|secs|seconds|req/s|rps|qps|tokens/s|tps)\b"
+    r"|\b(?:p50|p90|p95|p99|f1|precision|recall|accuracy|faithfulness|"
+    r"pass[_\s-]?rate|latency|throughput|rmse|mae|auc|roc|map|ndcg|mrr)\b"
+    r"[^.\n]{0,40}\d+(?:\.\d+)?"
+    r"|\b\d+(?:\.\d+)?\s*/\s*\d+\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def classify_evidence_type(
+    request: SourceRequest,
+    path: str | None,
+    payload: str,
+) -> Literal["code", "measurement"]:
+    if not path:
+        return "code"
+    if any(_match(path, pattern) for pattern in request.source.measurement_paths):
+        return "measurement"
+    suffix = PurePosixPath(path).suffix.lower()
+    if suffix in _CODE_SUFFIXES:
+        return "code"
+    if not _MEASUREMENT_SIGNAL_RE.search(payload):
+        return "code"
+    if suffix == ".pdf" or _MEASUREMENT_PATH_RE.search(path):
+        return "measurement"
+    return "code"
 
 
 def canonical(value) -> bytes:
@@ -54,14 +106,19 @@ def coverage(request: SourceRequest, revision: str | None, complete: bool,
 
 def evidence(request: SourceRequest, revision: str, path: str | None, payload: str,
              *, origin="snapshot", attribution="unverified", completeness="complete",
-             normalization=None, cells=None
+             normalization=None, cells=None, evidence_type: str | None = None
              ) -> EvidenceRecord:
     clean = sanitize_text(payload, request.policy)
     safe_path = sanitize_text(path, request.policy).text if path else None
+    resolved_type = (
+        evidence_type
+        if evidence_type is not None
+        else classify_evidence_type(request, path, clean.text)
+    )
     body = {"project_id": request.project_id, "source_id": request.source.source_id,
             "origin": origin, "revision": revision, "source_relative_path": safe_path,
-            "payload": clean.text, "attribution": attribution, "completeness": completeness,
-            "normalization": normalization, "cells": cells or []}
+            "payload": clean.text, "attribution": attribution, "evidence_type": resolved_type,
+            "completeness": completeness, "normalization": normalization, "cells": cells or []}
     record = EvidenceRecord(evidence_id="pending", content_digest="pending",
                             redactions=clean.redactions, **body)
     hashed = digest(record.model_dump(mode="json", exclude={"evidence_id", "content_digest"}))

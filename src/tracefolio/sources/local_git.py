@@ -11,6 +11,7 @@ from ..privacy import path_allowed, safe_relative
 from ..semantic import semantic_outline_payload
 from .base import ContextRequest, SourceRequest, coverage, evidence
 from .notebooks import filter_changed_cells, normalize_text
+from .pdfs import is_document_artifact
 
 
 def git(request: SourceRequest, *args: str, optional=False) -> bytes | None:
@@ -49,7 +50,8 @@ class LocalGitProvider:
         size = int(size_raw.strip())
         if max_bytes is not None and size > max_bytes:
             raise TracefolioError("source_byte_budget", exit_code=3)
-        limit = req.limits.max_notebook_bytes if path.endswith(".ipynb") else req.limits.max_text_file_bytes
+        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
+                 else req.limits.max_text_file_bytes)
         if size > limit:
             raise TracefolioError("content_budget", exit_code=3)
         mode = git(req, "ls-tree", revision, "--", path) or b""
@@ -86,13 +88,13 @@ class LocalGitProvider:
         size = int(size_raw.strip())
         if size > max_bytes:
             raise TracefolioError("source_byte_budget", exit_code=3)
-        limit = (req.limits.max_notebook_bytes if path.endswith(".ipynb")
+        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
                  else req.limits.max_text_file_bytes)
         raw = git(req, "cat-file", "blob", spec)
         if size <= limit:
             text, metadata = normalize_text(raw, path, req.limits)
             return text, metadata, size, "complete"
-        if path.endswith(".ipynb"):
+        if is_document_artifact(path):
             text, metadata = normalize_text(raw, path, req.limits)
         else:
             if b"\x00" in raw:

@@ -99,10 +99,26 @@ def brief_portfolio(snapshot):
         for work in entry.works:
             work_skills = sorted({s.name for s in work.skills})
             project_skills.update(work_skills)
+            work_metrics = [
+                {
+                    'claim_id': c.claim_id,
+                    'value': c.metric.value,
+                    'unit': c.metric.unit,
+                    'scope': c.metric.scope,
+                    'period_start': (c.metric.period_start.isoformat()
+                                     if c.metric.period_start else None),
+                    'period_end': (c.metric.period_end.isoformat()
+                                   if c.metric.period_end else None),
+                    'status': c.status,
+                }
+                for c in work.claims
+                if c.metric is not None
+            ]
             item = work.model_dump(include={
                 'work_id', 'title', 'problem', 'actions', 'implementation_status',
                 'contribution', 'analysis_status', 'review_status', 'unknowns'})
             item['skills'] = work_skills
+            item['metrics'] = work_metrics
             works_brief.append(item)
         entries.append({
             'project_id': entry.project_id, 'status': entry.status,

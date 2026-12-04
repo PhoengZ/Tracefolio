@@ -15,6 +15,7 @@ from ..private_config import REPOSITORY
 from ..semantic import semantic_outline_payload
 from .base import ContextRequest, SourceRequest, canonical, coverage, evidence
 from .notebooks import filter_changed_cells, normalize_text
+from .pdfs import is_document_artifact
 
 
 @dataclass
@@ -165,7 +166,8 @@ class GitHubPublicProvider:
             raise TracefolioError("context_out_of_scope")
         item = self._get(req, prefix + "/contents/" + quote(path, safe="/"),
                          {"ref": sha}).data
-        limit = req.limits.max_notebook_bytes if path.endswith(".ipynb") else req.limits.max_text_file_bytes
+        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
+                 else req.limits.max_text_file_bytes)
         if not isinstance(item, dict) or item.get("type") != "file" or item.get("size", limit + 1) > limit:
             raise TracefolioError("github_content_unavailable", exit_code=3)
         if item.get("encoding") != "base64":
@@ -189,9 +191,9 @@ class GitHubPublicProvider:
 
     def _snapshot_blob(self, req: SourceRequest, prefix: str, blob_sha: str,
                        path: str, size: int):
-        limit = (req.limits.max_notebook_bytes if path.endswith(".ipynb")
+        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
                  else req.limits.max_text_file_bytes)
-        if path.endswith(".ipynb") and size > limit:
+        if is_document_artifact(path) and size > limit:
             raise TracefolioError("github_content_unavailable", exit_code=3)
         item = self._get(req, prefix + "/git/blobs/" + blob_sha).data
         if not isinstance(item, dict) or item.get("encoding") != "base64":
@@ -203,7 +205,7 @@ class GitHubPublicProvider:
         if len(raw) <= limit:
             text, metadata = normalize_text(raw, path, req.limits)
             return text, metadata, "complete"
-        if path.endswith(".ipynb"):
+        if is_document_artifact(path):
             raise TracefolioError("github_content_unavailable", exit_code=3)
         if b"\x00" in raw:
             raise TracefolioError("binary_not_supported", exit_code=3)
