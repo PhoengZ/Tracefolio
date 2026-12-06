@@ -2,7 +2,7 @@
 
 A **cross-platform, Markdown-first AI Agent Plugin & MCP Server** that turns your GitHub repositories and local project directories into evidence-backed engineering portfolios and 1-page ATS resumes.
 
-Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and any **MCP-compatible host** via `uvx --from tracefolio tracefolio-mcp`.
+Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and any **MCP-compatible host** via `uvx --from git+https://github.com/PhoengZ/Tracefolio tracefolio-mcp`.
 
 ## Key Features
 
@@ -36,7 +36,7 @@ Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and an
     "mcpServers": {
       "tracefolio": {
         "command": "uvx",
-        "args": ["--from", "tracefolio", "tracefolio-mcp"],
+        "args": ["--from", "git+https://github.com/PhoengZ/Tracefolio", "tracefolio-mcp"],
         "env": {
           "TRACEFOLIO_GITHUB_CLIENT_ID": "<your-public-oauth-client-id>"
         }
@@ -44,7 +44,7 @@ Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and an
     }
   }
   ```
-  *(Before PyPI release or when running directly from GitHub/local checkout, replace `"tracefolio"` in `--from` with `"git+https://github.com/PhoengZ/Tracefolio"` or your local checkout path.)*
+  *(For local development without pushing to GitHub, replace the `--from` URL with your local checkout path.)*
 - **Local Development / Optional RenderCV Resume Toolchain:**
   ```text
   python -m pip install -e ".[dev]"

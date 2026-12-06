@@ -40,12 +40,16 @@ def test_cross_platform_manifests_present_and_consistent():
     claude_entries = {p.name for p in (ROOT / ".claude-plugin").iterdir()}
     assert claude_entries == {"plugin.json", "marketplace.json"}
 
-    # MCP configs across Antigravity and Claude/Cursor both target uvx --from tracefolio tracefolio-mcp
+    # MCP configs across Antigravity and Claude/Cursor both target GitHub-backed uvx tracefolio-mcp
     for mcp_path in (ROOT / "mcp_config.json", ROOT / ".mcp.json"):
         cfg = json.loads(mcp_path.read_text(encoding="utf-8"))
         server = cfg["mcpServers"]["tracefolio"]
         assert server["command"] == "uvx"
-        assert server["args"] == ["--from", "tracefolio", "tracefolio-mcp"]
+        assert server["args"] == [
+            "--from",
+            "git+https://github.com/PhoengZ/Tracefolio",
+            "tracefolio-mcp",
+        ]
 
     # Root plugin.json complies with Open Agent Plugin schema metadata
     root_manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))

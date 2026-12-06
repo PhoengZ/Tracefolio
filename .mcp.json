@@ -2,7 +2,7 @@
   "mcpServers": {
     "tracefolio": {
       "command": "uvx",
-      "args": ["--from", "tracefolio", "tracefolio-mcp"]
+      "args": ["--from", "git+https://github.com/PhoengZ/Tracefolio", "tracefolio-mcp"]
     }
   }
 }
