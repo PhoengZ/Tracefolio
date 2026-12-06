@@ -11,7 +11,6 @@ from tracefolio.authorship import (
     export_audit,
     parse_coauthor_trailers,
 )
-from tracefolio.cli import main
 from tracefolio.collection import collect_projects, source_fingerprint
 from tracefolio.contracts.knowledge import Claim, ProjectRecord, Provenance, WorkRecord
 from tracefolio.contracts.routes import Limits, ProjectRoute, RouteRegistry, SourceRoute
@@ -19,7 +18,7 @@ from tracefolio.errors import TracefolioError
 from tracefolio.privacy import PrivacyPolicy
 from tracefolio.private_config import ResolvedConfig, load_config
 from tracefolio.sources.base import SourceRequest
-from tracefolio.sources.github_public import ApiResponse, GitHubPublicProvider
+from tracefolio.sources.github_api import ApiResponse, GitHubPublicProvider
 from tracefolio.sources.local_git import LocalGitProvider
 from tracefolio.state import StateStore
 
@@ -460,18 +459,16 @@ def test_source_fingerprint_backward_compatible_when_github_id_unset(tmp_path, m
     assert fp_without != fp_with
 
 
-def test_cli_audit_authorship_subcommand(knowledge_workspace, monkeypatch, capsys):
-    cfg, _, path = knowledge_workspace
+def test_audit_authorship_export_roundtrip(knowledge_workspace):
+    cfg, _, _ = knowledge_workspace
     collect_projects(cfg, ["demo"])
-    monkeypatch.delenv("TRACEFOLIO_CONFIG_FILES", raising=False)
-    monkeypatch.setenv("TRACEFOLIO_CONFIG", str(path))
+    store = StateStore.open(cfg, read_only=True)
+    report = audit_projects(store, cfg.registry)
     target = cfg.state_root / "exports" / "audit.json"
-    rc = main(["audit", "authorship", "--all", "--out", str(target)])
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
+    export_audit(store, report, target)
+    out = json.loads(target.read_text(encoding="utf-8"))
     assert out["projects"][0]["project_id"] == "demo"
     assert out["projects"][0]["assessment"] == "unverifiable_non_git"
-    assert json.loads(target.read_text(encoding="utf-8")) == out
 
 
 def test_anti_taint_readme_and_minor_glue_touches():

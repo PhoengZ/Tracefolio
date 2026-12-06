@@ -6,14 +6,14 @@ import pytest
 from test_github_source import FakeGitHub
 from test_proposals import proposal_for, write_proposal
 
-from tracefolio.cli import main
 from tracefolio.collection import collect_projects
 from tracefolio.contracts.portfolio import PortfolioSnapshot
 from tracefolio.contracts.routes import ProjectRoute, SourceRoute, WorkUnit
+from tracefolio.errors import TracefolioError
 from tracefolio.investigation import create_packet
 from tracefolio.portfolio import export_portfolio, summarize_portfolio
 from tracefolio.proposals import apply_proposal
-from tracefolio.sources.github_public import GitHubPublicProvider
+from tracefolio.sources.github_api import GitHubPublicProvider
 from tracefolio.state import StateStore
 
 
@@ -90,25 +90,18 @@ def test_route_change_marks_last_good_generation_partial(knowledge_workspace):
     assert "route_changed" in [e.code for e in entry.errors]
 
 
-def test_cli_json_output_exit_codes_and_private_export(knowledge_workspace, monkeypatch, capsys):
+def test_portfolio_json_export_and_safe_error_boundaries(knowledge_workspace):
     cfg, _, path = knowledge_workspace
-    monkeypatch.delenv("TRACEFOLIO_CONFIG_FILES", raising=False)
-    monkeypatch.setenv("TRACEFOLIO_CONFIG", str(path))
-    assert main(["summarize", "--all", "--format", "json"]) == 3
-    assert json.loads(capsys.readouterr().out)["entries"][0]["status"] == "pending"
-    publish_demo(cfg, path.parent)
+    store = StateStore.open(cfg, read_only=True)
+    assert summarize_portfolio(store, cfg.registry).entries[0].status == "pending"
+    store = publish_demo(cfg, path.parent)
+    snapshot = summarize_portfolio(store, cfg.registry)
+    assert snapshot.entries[0].status == "ready"
     target = cfg.state_root / "exports" / "portfolio.json"
-    assert main(["summarize", "--all", "--format", "json", "--out", str(target)]) == 0
-    captured = capsys.readouterr()
-    assert captured.err == "" and json.loads(captured.out) == json.loads(target.read_text())
-    assert main(["summarize", "--all", "--out", str(path.parent / "unsafe.json")]) == 2
-    assert "unsafe_export" in capsys.readouterr().err
-    assert main(["summarize", "--project", "missing"]) == 2
-    assert "unknown_project" in capsys.readouterr().err
-    monkeypatch.setattr(StateStore, "open", lambda config: (_ for _ in ()).throw(
-        RuntimeError("PRIVATE_EXCEPTION")))
-    assert main(["summarize", "--all"]) == 4
-    assert "PRIVATE_EXCEPTION" not in capsys.readouterr().err
+    export_portfolio(store, snapshot, target)
+    assert json.loads(target.read_text(encoding="utf-8")) == snapshot.model_dump(mode="json")
+    with pytest.raises(TracefolioError, match="unsafe_export"):
+        export_portfolio(store, snapshot, path.parent / "unsafe.json")
 
 
 def test_export_rejects_source_and_escape_targets(knowledge_workspace, tmp_path):

@@ -1,11 +1,10 @@
 import json
 
-import pytest
-from test_portfolio_cli import publish_demo
+from test_portfolio_summary import publish_demo
 
-from tracefolio.cli import main
 from tracefolio.collection import collect_projects
 from tracefolio.contracts.routes import WorkUnit
+from tracefolio.portfolio import brief_portfolio, export_portfolio, summarize_portfolio
 from tracefolio.status import inspect_project
 
 
@@ -65,48 +64,33 @@ def test_missing_disabled_and_missing_work(knowledge_workspace):
     assert 'configured_work_missing' in result['reasons']
 
 
-@pytest.mark.parametrize('command', [['status', '--all'],
-                                   ['summarize', '--all', '--view', 'brief']])
-def test_read_commands_do_not_collect_or_write(knowledge_workspace, monkeypatch, capsys, command):
+def test_read_operations_do_not_collect_or_write(knowledge_workspace):
     cfg, _, path = knowledge_workspace
     store = publish_demo(cfg, path.parent)
-    monkeypatch.delenv('TRACEFOLIO_CONFIG_FILES', raising=False)
-    monkeypatch.setenv('TRACEFOLIO_CONFIG', str(path))
-    def forbidden(*args, **kwargs):
-        pytest.fail('Read command invoked an acquisition or analysis mutation')
-    for name in ['collect_projects', 'create_packet', 'apply_proposal']:
-        monkeypatch.setattr('tracefolio.cli.' + name, forbidden)
     before = {p.relative_to(store.root): p.read_bytes()
               for p in store.root.rglob('*') if p.is_file()}
-    assert main(command) == 0
-    output = json.loads(capsys.readouterr().out)
-    assert output['entries'][0]['project_id'] == 'demo'
+    status = inspect_project(store, cfg.registry.projects[0])
+    assert status['project_id'] == 'demo'
+    brief = brief_portfolio(summarize_portfolio(store, cfg.registry))
+    assert brief['entries'][0]['project_id'] == 'demo'
     after = {p.relative_to(store.root): p.read_bytes()
              for p in store.root.rglob('*') if p.is_file()}
     assert before == after
 
 
-def test_brief_omits_provenance_but_export_stays_full(knowledge_workspace, monkeypatch, capsys):
+def test_brief_omits_provenance_but_export_stays_full(knowledge_workspace):
     cfg, _, path = knowledge_workspace
     store = publish_demo(cfg, path.parent)
-    monkeypatch.delenv('TRACEFOLIO_CONFIG_FILES', raising=False)
-    monkeypatch.setenv('TRACEFOLIO_CONFIG', str(path))
     target = store.root / 'exports' / 'full.json'
-    assert main(['summarize', '--all', '--view', 'brief', '--out', str(target)]) == 0
-    text = capsys.readouterr().out
+    snapshot = summarize_portfolio(store, cfg.registry)
+    export_portfolio(store, snapshot, target)
+    brief = brief_portfolio(snapshot)
+    text = json.dumps(brief)
     for forbidden in ['evidence_refs', 'evidence_ids', 'packet_ids', 'collection_ids', 'payload']:
         assert forbidden not in text
     full = json.loads(target.read_text())
     assert full['entries'][0]['works'][0]['claims'][0]['evidence_refs']
-    assert json.loads(text)['entries'][0]['works'][0]['actions']
-
-
-def test_status_rejects_unknown_project(knowledge_workspace, monkeypatch, capsys):
-    _, _, path = knowledge_workspace
-    monkeypatch.delenv('TRACEFOLIO_CONFIG_FILES', raising=False)
-    monkeypatch.setenv('TRACEFOLIO_CONFIG', str(path))
-    assert main(['status', '--project', 'not-configured']) == 2
-    assert 'unknown_project' in capsys.readouterr().err
+    assert brief['entries'][0]['works'][0]['actions']
 
 
 def test_brief_portfolio_exposes_compact_skills_without_evidence_refs():

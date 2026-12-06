@@ -1,10 +1,8 @@
 import json
-import os
 from pathlib import Path
 
 import pytest
 
-from tracefolio.cli import main
 from tracefolio.collection import collect_projects
 from tracefolio.errors import TracefolioError
 from tracefolio.investigation import create_packet
@@ -300,8 +298,8 @@ def test_unrelated_reviewed_work_stays_reviewed_on_other_work_update(knowledge_w
     assert gen.work("work-beta").review_status == "unreviewed"
 
 
-def test_review_apply_cli_and_path_boundaries(knowledge_workspace, tmp_path, monkeypatch, capsys):
-    config, source, routes_path = knowledge_workspace
+def test_review_apply_path_boundaries(knowledge_workspace, tmp_path):
+    config, source, _ = knowledge_workspace
     store = _seed_two_works(config, tmp_path)
 
     # Path inside configured source root must be rejected.
@@ -320,19 +318,12 @@ def test_review_apply_cli_and_path_boundaries(knowledge_workspace, tmp_path, mon
         apply_review_feedback(store, checkout_fb)
     assert exc2.value.code == "unsafe_export"
 
-    # External private feedback file works via CLI.
+    # External private feedback file works directly.
     external_fb = tmp_path / "external_feedback.jsonl"
     external_fb.write_text(
         json.dumps({"project_id": "demo", "work_id": "work-alpha", "record_revision": 1, "verdict": "correct"}) + "\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("TRACEFOLIO_CONFIG", str(routes_path))
-    monkeypatch.delenv("TRACEFOLIO_CONFIG_FILES", raising=False)
-    code = main(["review", "apply", "--feedback", str(external_fb)])
-    assert code == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["updated_work_count"] == 1
-    assert payload["projects"][0]["updated_work_ids"] == ["work-alpha"]
-
-    # Ensure machine_review_forbidden guard on apply --proposal remains intact.
-    assert os.environ.get("TRACEFOLIO_CONFIG") == str(routes_path)
+    summary = apply_review_feedback(store, external_fb)
+    assert summary.updated_work_count == 1
+    assert summary.projects[0].updated_work_ids == ["work-alpha"]

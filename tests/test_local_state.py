@@ -2,7 +2,7 @@ import json
 import subprocess
 
 import pytest
-from test_portfolio_cli import publish_demo
+from test_portfolio_summary import publish_demo
 
 from tracefolio.errors import TracefolioError
 from tracefolio.portfolio import export_portfolio, summarize_portfolio

@@ -1,11 +1,23 @@
+"""Native GitHub REST API client and provider (OAuth token via OS Keyring / env).
+
+Replaces host `gh api` CLI subprocess calls with pure Python HTTP requests:
+- Public-first by default: refuses private repositories unless explicitly opted in
+  (`source.kind == "github"` and `source.visibility == "private"`).
+- Never leaks OAuth bearer tokens into responses, exceptions, or state.
+"""
+
+from __future__ import annotations
+
 import base64
 import difflib
 import json
-import subprocess
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from urllib.parse import quote, urlencode
 
+from ..auth.github_oauth import GITHUB_API_BASE, get_github_token
 from ..authorship import classify_commit_attribution, index_github_public_paths
 from ..contracts.common import to_utc
 from ..contracts.evidence import CollectionResult, ContextResult, SourceCursor
@@ -35,107 +47,162 @@ def _retry_after(headers: dict[str, str]) -> int | None:
     return None
 
 
-def _split_http_response(text: str) -> tuple[int | None, dict[str, str], str]:
-    rest = text
-    status: int | None = None
-    headers: dict[str, str] = {}
-    while rest.startswith("HTTP/") and "\n\n" in rest:
-        head, rest = rest.split("\n\n", 1)
-        lines = head.splitlines()
-        parts = lines[0].split()
-        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
-        headers = {}
-        for line in lines[1:]:
-            if ":" in line:
-                key, value = line.split(":", 1)
-                headers[key.strip().lower()] = value.strip()
-    return status, headers, rest
+def _is_rate_limited(status: int | None, headers: dict[str, str], body: str) -> bool:
+    return status == 429 or (
+        status == 403
+        and (
+            headers.get("x-ratelimit-remaining") == "0"
+            or "rate limit" in body.lower()
+        )
+    )
 
 
-class GhCliClient:
-    def __init__(self, timeout: int = 30, response_limit: int = 16777216):
+class GitHubHttpClient:
+    """Bounded, safe HTTPS client for api.github.com backed by OAuth Keyring / env tokens."""
+
+    def __init__(
+        self,
+        *,
+        token: str | None = None,
+        timeout: int = 30,
+        response_limit: int = 16777216,
+        api_base: str = GITHUB_API_BASE,
+        keyring_backend=None,
+        home_namespace: str | None = None,
+    ):
+        self._explicit_token = token
         self.timeout = timeout
         self.response_limit = response_limit
+        self.api_base = api_base.rstrip("/")
+        self._keyring_backend = keyring_backend
+        self._home_namespace = home_namespace
+
+    def _resolve_token(self) -> str | None:
+        if self._explicit_token:
+            return self._explicit_token
+        token, _ = get_github_token(
+            keyring_backend=self._keyring_backend,
+            home_namespace=self._home_namespace,
+        )
+        return token
+
+    def _request_json(self, path: str, params: dict[str, str] | None = None) -> ApiResponse:
+        endpoint = self.api_base + path + ("?" + urlencode(params) if params else "")
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "tracefolio-mcp/0.2.0",
+        }
+        token = self._resolve_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(endpoint, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                raw = resp.read(self.response_limit + 1)
+                if len(raw) > self.response_limit:
+                    raise TracefolioError("github_response_budget", exit_code=3)
+                body = raw.decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+            try:
+                err_body = exc.read(min(self.response_limit, 65536)).decode("utf-8", "replace")
+            except OSError:
+                err_body = ""
+            if _is_rate_limited(exc.code, resp_headers, err_body):
+                error = TracefolioError("github_rate_limited", exit_code=3)
+                error.retry_after = _retry_after(resp_headers)
+                raise error from None
+            if exc.code == 404:
+                raise TracefolioError("github_not_found", exit_code=3) from None
+            if exc.code in {401, 403}:
+                raise TracefolioError("github_not_public", exit_code=3) from None
+            raise TracefolioError("github_unavailable", exit_code=3) from None
+        except (urllib.error.URLError, OSError):
+            raise TracefolioError("github_unavailable", exit_code=3) from None
+
+        try:
+            data = json.loads(body)
+        except ValueError:
+            raise TracefolioError("github_invalid_json", exit_code=3) from None
+        return ApiResponse(data=data, headers=resp_headers, byte_count=len(raw))
 
     def get_json(self, path: str, params: dict[str, str] | None = None) -> ApiResponse:
-        if (not isinstance(path, str) or not path.startswith("/repos/")
-                or any(ch.isspace() for ch in path) or ".." in path.split("/")):
-            raise TracefolioError("invalid_repository")
-        endpoint = path + ("?" + urlencode(params) if params else "")
-        try:
-            result = subprocess.run(
-                ["gh", "api", "-i", "-H", "Accept: application/vnd.github+json", endpoint],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=self.timeout,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            raise TracefolioError("github_unavailable", exit_code=3) from None
-        status, headers, body = _split_http_response(result.stdout or "")
-        if status == 429 or (
-            status == 403
-            and (
-                headers.get("x-ratelimit-remaining") == "0"
-                or "rate limit" in (body + (result.stderr or "")).lower()
-            )
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/repos/")
+            or any(ch.isspace() for ch in path)
+            or ".." in path.split("/")
         ):
-            error = TracefolioError("github_rate_limited", exit_code=3)
-            error.retry_after = _retry_after(headers)
-            raise error
-        if status == 404:
-            raise TracefolioError("github_not_found", exit_code=3)
-        if status in {401, 403}:
-            raise TracefolioError("github_not_public", exit_code=3)
-        if result.returncode != 0 or (status is not None and status >= 400):
-            raise TracefolioError("github_unavailable", exit_code=3)
-        body_bytes = len(body.encode("utf-8"))
-        if body_bytes > self.response_limit:
-            raise TracefolioError("github_response_budget", exit_code=3)
-        try:
-            data = json.loads(body)
-        except ValueError:
-            raise TracefolioError("github_invalid_json", exit_code=3) from None
-        return ApiResponse(data=data, headers=headers, byte_count=body_bytes)
+            raise TracefolioError("invalid_repository")
+        return self._request_json(path, params)
 
     def get_authenticated_user(self) -> dict:
-        try:
-            result = subprocess.run(
-                ["gh", "api", "-i", "-H", "Accept: application/vnd.github+json", "/user"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=self.timeout,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            raise TracefolioError("github_unavailable", exit_code=3) from None
-        status, headers, body = _split_http_response(result.stdout or "")
-        if status == 429 or (
-            status == 403
-            and (
-                headers.get("x-ratelimit-remaining") == "0"
-                or "rate limit" in (body + (result.stderr or "")).lower()
-            )
-        ):
-            error = TracefolioError("github_rate_limited", exit_code=3)
-            error.retry_after = _retry_after(headers)
-            raise error
-        if result.returncode != 0 or (status is not None and status >= 400):
-            raise TracefolioError("github_unavailable", exit_code=3)
-        try:
-            data = json.loads(body)
-        except ValueError:
-            raise TracefolioError("github_invalid_json", exit_code=3) from None
+        token = self._resolve_token()
+        if not token:
+            raise TracefolioError("github_auth_required", "Authenticate with GitHub OAuth first.", exit_code=3)
+        resp = self._request_json("/user")
+        data = resp.data
         if not isinstance(data, dict) or not isinstance(data.get("id"), int):
             raise TracefolioError("github_invalid_json", exit_code=3)
         return {"id": data["id"], "login": data.get("login")}
 
+    def list_repositories(
+        self,
+        *,
+        include_private: bool = False,
+        include_contributed: bool = True,
+        per_page: int = 50,
+    ) -> list[dict]:
+        """List the authenticated user's repositories (public-first; private strictly opt-in)."""
+        token = self._resolve_token()
+        if not token:
+            raise TracefolioError(
+                "github_auth_required",
+                "Authenticate with GitHub OAuth (github_auth_start) before listing repositories.",
+                exit_code=3,
+            )
+        visibility = "all" if include_private else "public"
+        affiliation = "owner,collaborator,organization_member" if include_contributed else "owner"
+        resp = self._request_json(
+            "/user/repos",
+            {
+                "visibility": visibility,
+                "affiliation": affiliation,
+                "sort": "updated",
+                "per_page": str(max(1, min(per_page, 100))),
+            },
+        )
+        items = resp.data if isinstance(resp.data, list) else []
+        results: list[dict] = []
+        for repo in items:
+            if not isinstance(repo, dict):
+                continue
+            is_private = bool(repo.get("private"))
+            if is_private and not include_private:
+                continue
+            full_name = repo.get("full_name")
+            if not isinstance(full_name, str) or not REPOSITORY.fullmatch(full_name):
+                continue
+            results.append({
+                "repository": full_name,
+                "private": is_private,
+                "default_branch": repo.get("default_branch"),
+                "description": (repo.get("description") or "")[:200],
+                "language": repo.get("language"),
+                "updated_at": repo.get("updated_at"),
+                "archived": bool(repo.get("archived")),
+                "fork": bool(repo.get("fork")),
+            })
+        return results
 
-class GitHubPublicProvider:
+
+class GitHubApiProvider:
+    """GitHub source provider supporting public-first repos and explicit opt-in private repos."""
+
     def __init__(self, transport=None):
-        self.api = transport or GhCliClient()
+        self.api = transport or GitHubHttpClient()
         self._spent = 0
 
     def _get(self, req, path, params=None):
@@ -150,12 +217,22 @@ class GitHubPublicProvider:
             raise TracefolioError("source_byte_budget", exit_code=3)
         return response
 
-    def _repository(self, req):
+    def _repository(self, req: SourceRequest):
         if not REPOSITORY.fullmatch(req.locator) or req.locator.split("/")[1] in {".", ".."}:
             raise TracefolioError("invalid_repository")
         prefix = "/repos/" + req.locator
         metadata = self._get(req, prefix).data
-        if not isinstance(metadata, dict) or metadata.get("private") is not False:
+        if not isinstance(metadata, dict):
+            raise TracefolioError("github_invalid_json", exit_code=3)
+        is_private = metadata.get("private")
+        allow_private = req.source.kind == "github" and req.source.visibility == "private"
+        if is_private is True:
+            if not allow_private:
+                raise TracefolioError(
+                    "github_not_public",
+                    "Repository is private. Reconnect with allow_private=True and private OAuth scope to opt in.",
+                )
+        elif is_private is not False:
             raise TracefolioError("github_not_public")
         if metadata.get("full_name", "").casefold() != req.locator.casefold():
             raise TracefolioError("github_repository_moved")
@@ -541,3 +618,5 @@ class GitHubPublicProvider:
             cursor=cursor, evidence=records, coverage=coverage(req, target, complete, limitations),
             invalidated_paths=sorted(set(invalidated)), warnings=warnings, changed=bool(records))
 
+
+GitHubPublicProvider = GitHubApiProvider

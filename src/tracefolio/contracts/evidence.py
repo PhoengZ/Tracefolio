@@ -26,6 +26,7 @@ class EvidenceRecord(Artifact):
     redactions: list[str] = Field(default_factory=list)
     normalization: Literal["notebook-source-v1", "pdf-text-v1"] | None = None
     cells: list[CellProvenance] = Field(default_factory=list)
+    supersedes_evidence_id: str | None = None
 
 
 class SourceCursor(Artifact):

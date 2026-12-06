@@ -291,16 +291,14 @@ def test_lock_conflict_and_interrupted_state_pointer_preserve_previous(workspace
     assert store.read_state("demo").collection_revision == 1
 
 
-def test_collect_and_packet_cli_emit_only_safe_json(workspace, monkeypatch, capsys):
-    from tracefolio.cli import main
-    _, _, config_path = workspace
-    monkeypatch.delenv("TRACEFOLIO_CONFIG_FILES", raising=False)
-    monkeypatch.setenv("TRACEFOLIO_CONFIG", str(config_path))
-    assert main(["collect", "--all"]) == 0
-    assert json.loads(capsys.readouterr().out)["projects"][0]["status"] == "complete"
-    assert main(["packet", "create", "--project", "demo"]) == 0
-    output = capsys.readouterr().out
-    assert json.loads(output)["packet_id"].startswith("packet-")
+def test_collect_and_packet_emit_only_safe_json(workspace):
+    cfg, _, config_path = workspace
+    report = collect_projects(cfg, ["demo"]).as_dict()
+    assert report["projects"][0]["status"] == "complete"
+    store = StateStore.open(cfg)
+    result = create_packet(store, "demo").as_dict()
+    output = json.dumps(result)
+    assert result["packet_id"].startswith("packet-")
     assert str(config_path.parent.parent) not in output
 
 
@@ -356,7 +354,7 @@ def test_incremental_work_update_omits_prior_raw_evidence_and_provides_aliases(w
     assert packet.evidence_aliases["p1"] == prior_ev
 
 
-def test_packet_embeds_semantic_map_and_cli_supports_snapshot_mode_override(workspace):
+def test_packet_embeds_semantic_map_and_supports_snapshot_mode_override(workspace):
     from tracefolio.contracts.routes import WorkUnit
     from tracefolio.semantic import extract_semantic_symbols
     cfg, source, _ = workspace

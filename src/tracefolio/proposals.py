@@ -72,11 +72,29 @@ def apply_proposal(store: StateStore, proposal_path: Path) -> PublicationResult:
         proposal = AnalysisProposal.model_validate_json(path.read_text(encoding="utf-8"))
     except (OSError, ValidationError):
         raise TracefolioError("invalid_proposal") from None
+    return apply_proposal_data(store, proposal)
+
+
+def apply_proposal_data(
+    store: StateStore, proposal_input: AnalysisProposal | dict
+) -> PublicationResult:
+    if isinstance(proposal_input, AnalysisProposal):
+        proposal = proposal_input
+    else:
+        try:
+            proposal = AnalysisProposal.model_validate(proposal_input)
+        except ValidationError:
+            raise TracefolioError("invalid_proposal") from None
     _safe_strings(proposal.model_dump(mode="json"), store.config.policy)
     project = next((p for p in store.config.registry.projects
                     if p.project_id == proposal.project_id and p.enabled), None)
     if project is None:
         raise TracefolioError("unknown_project")
+    with store.lock(project.project_id):
+        return _apply_proposal_locked(store, project, proposal)
+
+
+def _apply_proposal_locked(store: StateStore, project, proposal: AnalysisProposal) -> PublicationResult:
     ledger = store.read_state(project.project_id)
     proposal_digest = digest(proposal.model_dump(mode="json"))
     if proposal_digest in ledger.accepted_proposals:
@@ -134,6 +152,8 @@ def apply_proposal(store: StateStore, proposal_path: Path) -> PublicationResult:
             raise TracefolioError("foreign_evidence")
         if refs & excluded:
             raise TracefolioError("excluded_evidence_reference")
+        if refs & set(ledger.retracted_evidence):
+            raise TracefolioError("evidence_retracted")
         if update.analysis_status == "ready" and any(
                 claim.status == "needs_review" for claim in update.claims):
             raise TracefolioError("unresolved_claim")
@@ -229,7 +249,7 @@ def apply_proposal(store: StateStore, proposal_path: Path) -> PublicationResult:
         work_ids=sorted(works), evidence_ids=ledger.evidence_ids,
         coverage=coverage, unknowns=unknowns,
     )
-    return store.publish(project.project_id, packet.base_generation_id, project_record,
-                         [works[key] for key in sorted(works)], ledger,
-                         proposal_digest=proposal_digest)
+    return store.publish_locked(project.project_id, packet.base_generation_id, project_record,
+                                [works[key] for key in sorted(works)], ledger,
+                                proposal_digest=proposal_digest)
 

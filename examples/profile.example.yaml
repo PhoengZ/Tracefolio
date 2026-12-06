@@ -1,5 +1,5 @@
-# Synthetic example only. Copy to the Git-ignored private `resumes/profile.yaml`
-# inside your private resume repository and replace every placeholder with real data.
+# Synthetic example only. Save to `~/.tracefolio/profile.yaml` (or via MCP tool
+# `resume_render(action="save_profile")`) and replace every placeholder with real data.
 
 basics:
   name: Jane Doe

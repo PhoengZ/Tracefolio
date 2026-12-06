@@ -1,19 +1,26 @@
-"""Check 1-page RenderCV resume PNGs for Top-vs-Bottom whitespace balance.
+"""Resume profile management, optional RenderCV rendering, and 1-page pixel layout verification.
 
-Measures actual rendered ink bounds directly from PNG pixels so layout checks
-match what human eyes see. Uses Pillow when installed and falls back to a
-pure-stdlib PNG decoder so it runs with zero extra dependencies in CI.
+Measures actual rendered ink bounds directly from PNG pixels so layout checks match
+what human eyes see. Uses Pillow when installed and falls back to a pure-stdlib PNG
+decoder so layout checks work with zero extra dependencies in CI.
 """
 
 from __future__ import annotations
 
-import argparse
-import json
+import os
+import re
 import struct
+import subprocess
 import sys
+import uuid
 import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+import yaml
+
+from .errors import TracefolioError
+from .private_config import reject_links
 
 PAGE_SIZES_IN: dict[str, tuple[float, float]] = {
     "us-letter": (8.5, 11.0),
@@ -21,6 +28,7 @@ PAGE_SIZES_IN: dict[str, tuple[float, float]] = {
 }
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
 
 
 @dataclass(frozen=True)
@@ -119,17 +127,17 @@ def _decode_png_stdlib(path: Path) -> tuple[int, int, list[bytearray]]:
         row = bytearray(raw[offset : offset + stride])
         offset += stride
 
-        if filter_type == 1:  # Sub
+        if filter_type == 1:
             for i in range(bpp, stride):
                 row[i] = (row[i] + row[i - bpp]) & 0xFF
-        elif filter_type == 2:  # Up
+        elif filter_type == 2:
             for i in range(stride):
                 row[i] = (row[i] + prev[i]) & 0xFF
-        elif filter_type == 3:  # Average
+        elif filter_type == 3:
             for i in range(stride):
                 left = row[i - bpp] if i >= bpp else 0
                 row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
-        elif filter_type == 4:  # Paeth
+        elif filter_type == 4:
             for i in range(stride):
                 left = row[i - bpp] if i >= bpp else 0
                 up = prev[i]
@@ -140,25 +148,25 @@ def _decode_png_stdlib(path: Path) -> tuple[int, int, list[bytearray]]:
 
         prev = row
 
-        if color_type == 0:  # Grayscale
+        if color_type == 0:
             gray = bytearray(row)
-        elif color_type == 2:  # RGB
+        elif color_type == 2:
             gray = bytearray(width)
             for x in range(width):
                 idx = x * 3
                 gray[x] = (77 * row[idx] + 150 * row[idx + 1] + 29 * row[idx + 2]) >> 8
-        elif color_type == 3:  # Indexed palette
+        elif color_type == 3:
             gray = bytearray(width)
             for x in range(width):
                 r, g, b = palette[row[x]]
                 gray[x] = (77 * r + 150 * g + 29 * b) >> 8
-        elif color_type == 4:  # Grayscale + Alpha (composite over white)
+        elif color_type == 4:
             gray = bytearray(width)
             for x in range(width):
                 g_val = row[x * 2]
                 alpha = row[x * 2 + 1]
                 gray[x] = (g_val * alpha + 255 * (255 - alpha)) // 255
-        else:  # RGBA (composite over white)
+        else:
             gray = bytearray(width)
             for x in range(width):
                 idx = x * 4
@@ -171,7 +179,9 @@ def _decode_png_stdlib(path: Path) -> tuple[int, int, list[bytearray]]:
     return width, height, gray_rows
 
 
-def _ink_bounds_pil(path: Path, ink_threshold: int) -> tuple[int, int, tuple[int, int, int, int] | None]:
+def _ink_bounds_pil(
+    path: Path, ink_threshold: int
+) -> tuple[int, int, tuple[int, int, int, int] | None]:
     from PIL import Image
 
     with Image.open(path) as img:
@@ -183,7 +193,7 @@ def _ink_bounds_pil(path: Path, ink_threshold: int) -> tuple[int, int, tuple[int
             gray = img.convert("L")
         width, height = gray.size
         mask = gray.point(lambda p: 255 if p < ink_threshold else 0)
-        bbox = mask.getbbox()  # (left, top, right_exclusive, bottom_exclusive)
+        bbox = mask.getbbox()
         return width, height, bbox
 
 
@@ -239,7 +249,9 @@ def check_resume_layout(
     force_stdlib: bool = False,
 ) -> LayoutMetrics:
     if page_size not in PAGE_SIZES_IN:
-        raise ValueError(f"Unsupported page_size={page_size!r}; expected one of {list(PAGE_SIZES_IN)}")
+        raise ValueError(
+            f"Unsupported page_size={page_size!r}; expected one of {list(PAGE_SIZES_IN)}"
+        )
 
     page_w_in, page_h_in = PAGE_SIZES_IN[page_size]
 
@@ -419,64 +431,202 @@ def check_resume_layout(
     )
 
 
-def _format_human(metrics: LayoutMetrics) -> str:
-    if metrics.top_in is None or metrics.bottom_in is None:
-        lines = [
-            f"[{metrics.status}] {metrics.target} (png_count={metrics.png_count}, rec={metrics.recommendation})"
-        ]
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except OSError:
+        raise TracefolioError("state_write_failed", exit_code=4) from None
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def get_profile(workspace) -> dict:
+    """Read ~/.tracefolio/profile.yaml if present."""
+    path: Path = workspace.profile_path
+    reject_links(path)
+    if not path.exists():
+        return {"exists": False, "profile_path": str(path), "profile": None}
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(raw)
+    except (OSError, yaml.YAMLError):
+        raise TracefolioError("invalid_profile", "Could not parse profile.yaml.") from None
+    return {"exists": True, "profile_path": str(path), "profile": data}
+
+
+def save_profile(workspace, profile: dict | str) -> dict:
+    """Save personal career profile to ~/.tracefolio/profile.yaml atomically."""
+    path: Path = workspace.profile_path
+    reject_links(path)
+    if isinstance(profile, str):
+        try:
+            parsed = yaml.safe_load(profile)
+            if not isinstance(parsed, dict):
+                raise TracefolioError("invalid_profile", "profile YAML must be a mapping.")
+            text = profile if profile.endswith("\n") else profile + "\n"
+        except yaml.YAMLError:
+            raise TracefolioError("invalid_profile", "Invalid YAML in profile.") from None
+    elif isinstance(profile, dict):
+        text = yaml.safe_dump(profile, sort_keys=False, allow_unicode=True)
     else:
-        lines = [
-            f"[{metrics.status}] {metrics.target} ({metrics.png_file}, {metrics.width_px}x{metrics.height_px})",
-            (
-                f"  top={metrics.top_in:.3f}in ({metrics.top_pct:.2f}%) | "
-                f"bottom={metrics.bottom_in:.3f}in ({metrics.bottom_pct:.2f}%) | "
-                f"bottom/top={metrics.bottom_to_top_ratio:.2f}x | "
-                f"delta={metrics.vertical_delta_in:+.3f}in | "
-                f"ink_span={metrics.ink_span_pct:.2f}% | "
-                f"rec={metrics.recommendation}"
-            ),
-        ]
-    for msg in metrics.failures:
-        lines.append(f"  - {msg}")
-    return "\n".join(lines)
+        raise TracefolioError("invalid_profile", "Profile must be a YAML string or object.")
+    _atomic_write_text(path, text)
+    return {"status": "saved", "profile_path": str(path)}
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Verify 1-page RenderCV resume PNGs for Top-vs-Bottom whitespace symmetry."
-    )
-    parser.add_argument("targets", nargs="+", type=Path, help="Output directory or PNG file path(s).")
-    parser.add_argument("--page-size", choices=sorted(PAGE_SIZES_IN), default="us-letter")
-    parser.add_argument("--ink-threshold", type=int, default=245)
-    parser.add_argument("--min-margin-in", type=float, default=0.32)
-    parser.add_argument("--max-bottom-to-top-ratio", type=float, default=1.45)
-    parser.add_argument("--max-vertical-delta-in", type=float, default=0.22)
-    parser.add_argument("--max-bottom-tighter-than-top-in", type=float, default=0.12)
-    parser.add_argument("--json", action="store_true", dest="as_json")
-    args = parser.parse_args(argv)
-
-    results = [
-        check_resume_layout(
-            target,
-            page_size=args.page_size,
-            ink_threshold=args.ink_threshold,
-            min_margin_in=args.min_margin_in,
-            max_bottom_to_top_ratio=args.max_bottom_to_top_ratio,
-            max_vertical_delta_in=args.max_vertical_delta_in,
-            max_bottom_tighter_than_top_in=args.max_bottom_tighter_than_top_in,
+def _safe_slug(role_slug: str) -> str:
+    clean = role_slug.strip()
+    if not _SLUG_RE.fullmatch(clean):
+        raise TracefolioError(
+            "invalid_arguments",
+            "role_slug must contain only letters, digits, hyphens, or underscores (1-81 chars).",
         )
-        for target in args.targets
-    ]
+    return clean
 
-    if args.as_json:
-        payload = [asdict(item) for item in results]
-        print(json.dumps(payload[0] if len(payload) == 1 else payload, indent=2))
+
+def render_resume(
+    workspace,
+    *,
+    role_slug: str,
+    rendercv_yaml: str,
+    page_size: str = "us-letter",
+    runner=None,
+) -> dict:
+    """Write RenderCV YAML under ~/.tracefolio/resumes/Resume-<slug>/, render PDF+PNG, and check layout."""
+    slug = _safe_slug(role_slug)
+    if page_size not in PAGE_SIZES_IN:
+        raise TracefolioError("invalid_arguments", f"Unsupported page_size '{page_size}'.")
+    try:
+        parsed = yaml.safe_load(rendercv_yaml)
+    except yaml.YAMLError:
+        raise TracefolioError("invalid_yaml", "RenderCV input is not valid YAML.") from None
+    if not isinstance(parsed, dict) or "cv" not in parsed:
+        raise TracefolioError("invalid_yaml", "RenderCV YAML must contain a top-level 'cv' section.")
+    design = parsed.get("design")
+    if isinstance(design, dict):
+        page_cfg = design.get("page")
+        if isinstance(page_cfg, dict) and page_cfg.get("size") is not None:
+            yaml_size = str(page_cfg["size"]).strip().lower()
+            if yaml_size != page_size:
+                raise TracefolioError(
+                    "invalid_yaml",
+                    f"design.page.size='{yaml_size}' does not match page_size='{page_size}'.",
+                )
+
+    resumes_root = workspace.resumes_dir
+    reject_links(resumes_root)
+    raw_out_dir = resumes_root / f"Resume-{slug}"
+    reject_links(raw_out_dir)
+    out_dir = raw_out_dir.resolve()
+    if not out_dir.is_relative_to(resumes_root.resolve()):
+        raise TracefolioError("unsafe_root", "Output directory escaped resumes root.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    yaml_path = out_dir / "resume.yaml"
+    reject_links(yaml_path)
+    _atomic_write_text(
+        yaml_path,
+        rendercv_yaml if rendercv_yaml.endswith("\n") else rendercv_yaml + "\n",
+    )
+
+    # Clear stale outputs from previous renders so multi-page retries never see old PNGs.
+    for pattern in ("*.png", "*.pdf", "*.typ"):
+        for stale in out_dir.glob(pattern):
+            reject_links(stale)
+            if stale.is_file():
+                stale.unlink()
+
+    if runner is not None:
+        code, stderr = runner(yaml_path, out_dir)
     else:
-        for item in results:
-            print(_format_human(item))
+        try:
+            import rendercv  # noqa: F401
+        except ImportError:
+            raise TracefolioError(
+                "rendercv_not_installed",
+                "Optional dependency 'rendercv[full]' is not installed. "
+                "Install it with: pip install 'tracefolio[resume]' or uv tool install 'tracefolio[resume]'.",
+                exit_code=3,
+            ) from None
+        cmd = [
+            sys.executable,
+            "-m",
+            "rendercv",
+            "render",
+            str(yaml_path),
+            "--output-folder",
+            str(out_dir),
+            "--dont-generate-markdown",
+            "--dont-generate-html",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=120,
+                check=False,
+            )
+            code, stderr = proc.returncode, (proc.stderr or proc.stdout or "")[-1000:]
+        except (OSError, subprocess.TimeoutExpired):
+            raise TracefolioError("rendercv_failed", "RenderCV execution failed or timed out.", exit_code=4) from None
 
-    return 0 if all(item.status == "PASS" for item in results) else 1
+    if code != 0:
+        raise TracefolioError(
+            "rendercv_failed",
+            f"RenderCV exited with code {code}: {stderr.strip()[:400]}",
+            exit_code=4,
+        )
+
+    pdfs = sorted(out_dir.glob("*.pdf"))
+    pngs = sorted(out_dir.glob("*.png"))
+    layout = asdict(check_resume_layout(out_dir, page_size=page_size))
+    return {
+        "status": "rendered",
+        "output_dir": str(out_dir),
+        "yaml_path": str(yaml_path),
+        "pdf_files": [str(p) for p in pdfs],
+        "png_files": [str(p) for p in pngs],
+        "layout": layout,
+    }
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def check_layout_for_role(
+    workspace,
+    *,
+    role_slug: str | None = None,
+    target_path: str | None = None,
+    page_size: str = "us-letter",
+) -> dict:
+    """Run pixel-level 1-page layout check on a rendered resume folder or PNG inside ~/.tracefolio/resumes/."""
+    resumes_root = workspace.resumes_dir
+    reject_links(resumes_root)
+    if role_slug:
+        slug = _safe_slug(role_slug)
+        raw = resumes_root / f"Resume-{slug}"
+        reject_links(raw)
+        target = raw.resolve()
+        if not target.is_relative_to(resumes_root.resolve()):
+            raise TracefolioError("unsafe_root", "Resume target escaped resumes directory.")
+    elif target_path:
+        raw = Path(target_path)
+        if not raw.is_absolute():
+            raise TracefolioError("unsafe_root", "target_path must be absolute.")
+        reject_links(raw)
+        target = raw.resolve()
+        if not target.is_relative_to(resumes_root.resolve()):
+            raise TracefolioError("unsafe_root", "target_path must be inside Tracefolio resumes directory.")
+    else:
+        raise TracefolioError("invalid_arguments", "Provide either role_slug or target_path.")
+    if not target.exists():
+        raise TracefolioError("not_found", f"Resume target does not exist: {target}")
+    return asdict(check_resume_layout(target, page_size=page_size))

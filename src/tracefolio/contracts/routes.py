@@ -1,8 +1,23 @@
+import re
 from typing import Literal
 
 from pydantic import Field, model_validator
 
 from .common import Artifact, EnvRef, Id, StrictModel
+
+REPOSITORY_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
+
+DEFAULT_EXCLUDE_PATHS = [
+    ".git/**",
+    "node_modules/**",
+    ".venv/**",
+    "venv/**",
+    "__pycache__/**",
+    "dist/**",
+    "build/**",
+    ".next/**",
+    "target/**",
+]
 
 
 class Limits(StrictModel):
@@ -18,10 +33,14 @@ class Limits(StrictModel):
 class Owner(StrictModel):
     author_emails_env: EnvRef | None = None
     github_user_id_env: EnvRef | None = None
+    author_emails: list[str] = Field(default_factory=list)
+    github_user_id: int | None = Field(default=None, ge=1)
+    github_login: str | None = None
 
 
 class Privacy(StrictModel):
     redact_values_env: EnvRef | None = None
+    redact_values: list[str] = Field(default_factory=list)
 
 
 class WorkUnit(StrictModel):
@@ -32,23 +51,46 @@ class WorkUnit(StrictModel):
 
 class SourceRoute(StrictModel):
     source_id: Id
-    kind: Literal["local_git", "local_directory", "github_public"]
+    kind: Literal["local_git", "local_directory", "github", "github_public"]
     collection_mode: Literal["commits", "snapshot"] = "commits"
+    visibility: Literal["public", "private"] = "public"
     root_env: EnvRef | None = None
+    root_path: str | None = None
     repository_env: EnvRef | None = None
+    repository: str | None = None
     ref: str | None = None
     include_paths: list[str] = Field(default_factory=lambda: ["README.md"])
     exclude_paths: list[str] = Field(default_factory=list)
     measurement_paths: list[str] = Field(default_factory=list)
     work_units: list[WorkUnit] = Field(default_factory=list)
 
+    @property
+    def is_github(self) -> bool:
+        return self.kind in {"github", "github_public"}
+
     @model_validator(mode="after")
     def binding_shape(self):
-        if self.kind == "github_public":
-            if not self.repository_env or self.root_env:
-                raise ValueError("GitHub requires only a repository environment reference")
-        elif not self.root_env or self.repository_env:
-            raise ValueError("Local sources require only a root environment reference")
+        if self.kind in {"github", "github_public"}:
+            has_repo = bool(self.repository_env) != bool(self.repository)
+            if not has_repo or self.root_env or self.root_path:
+                raise ValueError(
+                    "GitHub requires exactly one of repository or repository_env and no root path"
+                )
+            if self.repository and (
+                not REPOSITORY_RE.fullmatch(self.repository)
+                or self.repository.split("/")[1] in {".", ".."}
+            ):
+                raise ValueError("Invalid GitHub repository format (expected owner/repo)")
+            if self.kind == "github_public" and self.visibility != "public":
+                raise ValueError("github_public sources must have public visibility")
+        else:
+            has_root = bool(self.root_env) != bool(self.root_path)
+            if not has_root or self.repository_env or self.repository:
+                raise ValueError(
+                    "Local sources require exactly one of root_path or root_env and no repository"
+                )
+            if self.visibility != "public":
+                raise ValueError("Local sources do not use GitHub visibility settings")
         if self.kind == "local_directory" and self.ref is not None:
             raise ValueError("A directory snapshot has no Git ref")
         if self.ref and (self.ref.startswith("-") or any(c in self.ref for c in "\r\n\0")):
@@ -87,11 +129,11 @@ class ProjectRoute(StrictModel):
 
 
 class RouteRegistry(Artifact):
-    state_dir_env: EnvRef = "TRACEFOLIO_STATE_DIR"
+    state_dir_env: EnvRef | None = "TRACEFOLIO_STATE_DIR"
     owner: Owner = Field(default_factory=Owner)
     privacy: Privacy = Field(default_factory=Privacy)
     limits: Limits = Field(default_factory=Limits)
-    projects: list[ProjectRoute]
+    projects: list[ProjectRoute] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def unique_projects(self):

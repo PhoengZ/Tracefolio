@@ -6,13 +6,13 @@ import pytest
 from test_local_sources import commit, git, request
 from test_proposals import proposal_for, write_proposal
 
-from tracefolio.cli import main
 from tracefolio.collection import collect_projects
 from tracefolio.errors import TracefolioError
-from tracefolio.investigation import create_packet
+from tracefolio.investigation import create_packet, extend_packet
 from tracefolio.portfolio import summarize_portfolio
 from tracefolio.private_config import load_config
 from tracefolio.proposals import apply_proposal
+from tracefolio.sources.base import ContextRequest
 from tracefolio.sources.local_directory import LocalDirectoryProvider
 from tracefolio.state import StateStore
 
@@ -83,18 +83,22 @@ def test_private_surfaces_and_injection_stay_data_through_pipeline(
     assert all(e.attribution == "other" for e in packet.evidence)
     assert any(injection in e.payload for e in packet.evidence)
     assert any("-# [REDACTED_CREDENTIAL]" in e.payload for e in packet.evidence)
+    with pytest.raises(TracefolioError, match="context_out_of_scope"):
+        extend_packet(
+            store,
+            ContextRequest(
+                store.source_request("demo", "code"),
+                packet.evidence[0].revision,
+                "../private/secret.py",
+                packet.packet_id,
+            ),
+        )
     proposal = cfg.state_root / "proposal.json"
     write_proposal(proposal, proposal_for(packet))
     apply_proposal(store, proposal)
-    assert summarize_portfolio(store, cfg.registry).entries[0].works[0].contribution == "unverified"
-    monkeypatch.delenv("TRACEFOLIO_CONFIG_FILES", raising=False)
-    monkeypatch.setenv("TRACEFOLIO_CONFIG", str(config_path))
-    assert main(["summarize", "--all"]) == 0
-    assert main(["context", "--packet", packet.packet_id, "--source", "code",
-                 "--revision", packet.evidence[0].revision, "--path", "../private/secret.py"]) == 2
-    output = capsys.readouterr()
+    snapshot_json = summarize_portfolio(store, cfg.registry).model_dump_json()
     artifacts = "\n".join(p.read_text(encoding="utf-8") for p in cfg.state_root.rglob("*.json"))
-    combined = artifacts + output.out + output.err
+    combined = artifacts + snapshot_json
     for value in (token, endpoint, absolute, str(source), str(config_path), "third-party@example.invalid"):
         assert value not in combined
     assert not outsider.exists() and commands

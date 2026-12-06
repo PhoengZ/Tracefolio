@@ -150,7 +150,7 @@ def _audit_commit_label(
     if attribution == "shared":
         return "shared"
     if attribution == "other":
-        return "other_account" if source_kind == "github_public" else "unmatched_local_author"
+        return "other_account" if source_kind in {"github", "github_public"} else "unmatched_local_author"
     return "unverified"
 
 
@@ -231,7 +231,7 @@ def _component_verdict(
     if self_commits > 0:
         return "shared_with_others"
     if other_commits > 0:
-        return "other_only" if kind == "github_public" else "unmatched_local_only"
+        return "other_only" if kind in {"github", "github_public"} else "unmatched_local_only"
     if merge_commits > 0:
         return "merge_context_only"
     return "unverified"
@@ -248,7 +248,7 @@ def _source_assessment(index: SourceAuthorshipIndex, *, has_identity: bool) -> s
     if index.self_commits > 0:
         return "mixed_or_shared"
     if index.other_or_unmatched_commits > 0:
-        return "other_only" if index.kind == "github_public" else "unmatched_local_only"
+        return "other_only" if index.kind in {"github", "github_public"} else "unmatched_local_only"
     if index.merge_context_commits > 0:
         return "merge_context_only"
     return "unverified"
@@ -969,12 +969,12 @@ def audit_projects(
     github_user_override: tuple[int | None, str | None] | None = None,
 ) -> AuthorshipAuditReport:
     """Run read-only two-layer authorship audit (Layer 1 components + Layer 2 works/claims)."""
-    from .sources.github_public import GhCliClient, GitHubPublicProvider
+    from .sources.github_api import GitHubApiProvider, GitHubHttpClient
     from .sources.local_git import git as local_git_exec
 
     config = store.config
     has_github_sources = any(
-        p.enabled and any(s.kind == "github_public" for s in p.sources)
+        p.enabled and any(s.is_github for s in p.sources)
         for p in registry.projects
     )
     report_limitations: list[str] = [
@@ -986,9 +986,9 @@ def audit_projects(
     ]
 
     gh_user_id: int | None = config.github_user_id
-    gh_login: str | None = None
+    gh_login: str | None = config.github_login
     gh_authenticated = False
-    gh_client = github_transport or GhCliClient()
+    gh_client = github_transport or GitHubHttpClient()
 
     if github_user_override is not None:
         override_id, override_login = github_user_override
@@ -1018,7 +1018,7 @@ def audit_projects(
     project_ledgers = {}
     project_errors: dict[str, list[str]] = defaultdict(list)
 
-    # Pass 1: Index all github_public sources first so derived owner emails feed into local_git.
+    # Pass 1: Index all GitHub sources first so derived owner emails feed into local_git.
     for project in registry.projects:
         if not project.enabled:
             continue
@@ -1029,21 +1029,21 @@ def audit_projects(
             project_errors[project.project_id].append(error.code)
             continue
         for source in project.sources:
-            if source.kind != "github_public":
+            if not source.is_github:
                 continue
             state = ledger.sources.get(source.source_id)
             revision = state.cursor.head if state and state.cursor.head else None
             if not revision:
                 source_indices[(project.project_id, source.source_id)] = SourceAuthorshipIndex(
                     source_id=source.source_id,
-                    kind="github_public",
+                    kind=source.kind,
                     pinned_revision=None,
                     limitations=["source_not_collected"],
                 )
                 continue
             try:
                 req = store.source_request(project.project_id, source.source_id)
-                provider = GitHubPublicProvider(gh_client)
+                provider = GitHubApiProvider(gh_client)
                 tree_paths, tree_limits = _github_tree_paths(provider, req, revision)
                 idx = index_github_public_paths(
                     provider,
@@ -1054,13 +1054,14 @@ def audit_projects(
                     owner_github_login=gh_login,
                     owner_emails_override=config.author_emails,
                 )
+                idx.kind = source.kind
                 idx.limitations = sorted(set(idx.limitations + tree_limits))
                 derived_emails.update(idx.derived_owner_emails)
                 source_indices[(project.project_id, source.source_id)] = idx
             except TracefolioError as error:
                 source_indices[(project.project_id, source.source_id)] = SourceAuthorshipIndex(
                     source_id=source.source_id,
-                    kind="github_public",
+                    kind=source.kind,
                     pinned_revision=revision,
                     limitations=[error.code],
                 )
@@ -1073,7 +1074,7 @@ def audit_projects(
             continue
         ledger = project_ledgers[project.project_id]
         for source in project.sources:
-            if source.kind == "github_public":
+            if source.is_github:
                 continue
             state = ledger.sources.get(source.source_id)
             revision = state.cursor.head if state and state.cursor.head else None
@@ -1201,10 +1202,10 @@ def audit_projects(
                 return "path", "unverified", comp, rel, None
             if rec.origin == "git_commit":
                 meta = idx.commit_meta.get(rec.revision)
-                if meta is None and idx.kind == "github_public" and gh_user_id is not None:
+                if meta is None and idx.kind in {"github", "github_public"} and gh_user_id is not None:
                     try:
                         req = store.source_request(proj_id, rec.source_id)
-                        provider = GitHubPublicProvider(gh_client)
+                        provider = GitHubApiProvider(gh_client)
                         prefix, _ = provider._repository(req)
                         data = provider._get(req, prefix + "/commits/" + rec.revision).data
                         if isinstance(data, dict) and data.get("sha"):

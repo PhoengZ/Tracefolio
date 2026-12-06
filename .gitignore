@@ -9,6 +9,7 @@ htmlcov/
 build/
 dist/
 .superpowers/
+.gemini/
 .env
 .env.*
 *.env
