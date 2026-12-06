@@ -5,15 +5,19 @@ from .contracts.evidence import CollectionManifest, SourceCursor
 from .errors import TracefolioError
 from .privacy import path_allowed
 from .sources.base import digest
-from .sources.github_public import GitHubPublicProvider
+from .sources.github_api import GitHubApiProvider
 from .sources.local_directory import LocalDirectoryProvider
 from .sources.local_git import LocalGitProvider
 from .state import SourceState, StateStore, work_evidence_refs
 
 
 def provider_for(kind):
-    return {"local_git": LocalGitProvider, "local_directory": LocalDirectoryProvider,
-            "github_public": GitHubPublicProvider}[kind]()
+    return {
+        "local_git": LocalGitProvider,
+        "local_directory": LocalDirectoryProvider,
+        "github": GitHubApiProvider,
+        "github_public": GitHubApiProvider,
+    }[kind]()
 
 
 def source_fingerprint(config, project, source, *, include_default_mode=True):

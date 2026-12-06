@@ -1,6 +1,8 @@
 import base64
 import copy
-import subprocess
+import io
+import urllib.error
+import urllib.request
 
 import pytest
 
@@ -8,7 +10,12 @@ from tracefolio.contracts.routes import Limits, SourceRoute
 from tracefolio.errors import TracefolioError
 from tracefolio.privacy import PrivacyPolicy
 from tracefolio.sources.base import SourceRequest
-from tracefolio.sources.github_public import ApiResponse, GhCliClient, GitHubPublicProvider
+from tracefolio.sources.github_api import (
+    ApiResponse,
+    GitHubApiProvider,
+    GitHubHttpClient,
+    GitHubPublicProvider,
+)
 
 SHA = "a" * 40
 OLDER = "b" * 40
@@ -84,18 +91,26 @@ def test_public_commit_message_diff_and_unknown_authorship():
 
 
 def test_rate_limit_retains_safe_retry_after_without_http_body(monkeypatch):
-    def fake_run(cmd, **kwargs):
-        assert cmd[:3] == ["gh", "api", "-i"]
-        raw = "HTTP/2.0 429 Too Many Requests\nRetry-After: 60\n\n{\"message\":\"PRIVATE_HTTP_BODY\"}"
-        return subprocess.CompletedProcess(cmd, 1, stdout=raw, stderr="PRIVATE_STDERR")
+    class _Headers(dict):
+        def items(self):
+            return super().items()
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def fake_urlopen(request, timeout=30):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            429,
+            "Too Many Requests",
+            hdrs=_Headers({"Retry-After": "60"}),
+            fp=io.BytesIO(b'{"message":"PRIVATE_HTTP_BODY"}'),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     with pytest.raises(TracefolioError) as caught:
-        GhCliClient().get_json("/repos/example/demo", {})
+        GitHubHttpClient(token="gho_SECRET_TOKEN_VALUE").get_json("/repos/example/demo", {})
     assert caught.value.code == "github_rate_limited"
     assert caught.value.retry_after == 60
     assert "PRIVATE_HTTP_BODY" not in str(caught.value)
-    assert "PRIVATE_STDERR" not in str(caught.value)
+    assert "gho_SECRET_TOKEN_VALUE" not in str(caught.value)
 
 
 def test_history_and_detail_pagination_preserve_coverage():
@@ -150,32 +165,66 @@ def test_invalid_repository_rejected(locator):
         GitHubPublicProvider(FakeGitHub()).collect_source(request, None)
 
 
-def test_gh_client_parses_headers_and_rejects_invalid_paths(monkeypatch):
+def test_github_http_client_parses_headers_and_rejects_invalid_paths(monkeypatch):
     with pytest.raises(TracefolioError, match="invalid_repository"):
-        GhCliClient().get_json("https://evil.invalid/secret", {})
+        GitHubHttpClient().get_json("https://evil.invalid/secret", {})
     with pytest.raises(TracefolioError, match="invalid_repository"):
-        GhCliClient().get_json("/repos/example/../secret", {})
+        GitHubHttpClient().get_json("/repos/example/../secret", {})
 
-    def ok_run(cmd, **kwargs):
-        assert cmd[-1] == "/repos/example/demo/commits?page=1"
-        raw = (
-            "HTTP/2.0 200 OK\n"
-            "Link: <https://api.github.com/next>; rel=\"next\"\n\n"
-            "[{\"sha\":\"abc\"}]"
-        )
-        return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
+    class _FakeResp:
+        def __init__(self):
+            self.headers = {"Link": '<https://api.github.com/next>; rel="next"'}
 
-    monkeypatch.setattr(subprocess, "run", ok_run)
-    response = GhCliClient().get_json("/repos/example/demo/commits", {"page": "1"})
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            return b'[{"sha":"abc"}]'
+
+    def ok_urlopen(request, timeout=30):
+        assert request.full_url.endswith("/repos/example/demo/commits?page=1")
+        assert request.headers["Authorization"] == "Bearer gho_test"
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", ok_urlopen)
+    response = GitHubHttpClient(token="gho_test").get_json("/repos/example/demo/commits", {"page": "1"})
     assert response.data == [{"sha": "abc"}]
     assert 'rel="next"' in response.headers["link"]
 
-    def missing_gh(cmd, **kwargs):
-        raise FileNotFoundError("gh")
+    def failing_urlopen(request, timeout=30):
+        raise urllib.error.URLError("offline")
 
-    monkeypatch.setattr(subprocess, "run", missing_gh)
+    monkeypatch.setattr(urllib.request, "urlopen", failing_urlopen)
     with pytest.raises(TracefolioError, match="github_unavailable"):
-        GhCliClient().get_json("/repos/example/demo", {})
+        GitHubHttpClient(token="gho_test").get_json("/repos/example/demo", {})
+
+
+def test_private_repo_requires_explicit_opt_in():
+    api = FakeGitHub()
+    api.private = True
+    # Public-first default rejects private repositories
+    public_req = SourceRequest(
+        "demo",
+        SourceRoute(source_id="code", kind="github", visibility="public",
+                    repository="example/demo", include_paths=["**/*.py"]),
+        "example/demo", Limits(), PrivacyPolicy(),
+    )
+    with pytest.raises(TracefolioError, match="github_not_public"):
+        GitHubApiProvider(api).collect_source(public_req, None)
+
+    # Explicit private opt-in succeeds
+    private_req = SourceRequest(
+        "demo",
+        SourceRoute(source_id="code", kind="github", visibility="private",
+                    repository="example/demo", include_paths=["**/*.py"]),
+        "example/demo", Limits(), PrivacyPolicy(),
+    )
+    res = GitHubApiProvider(api).collect_source(private_req, None)
+    assert res.coverage.state == "complete"
+    assert res.cursor.head == SHA
 
 
 def test_rate_limit_stops_requests_and_preserves_remaining_queue():

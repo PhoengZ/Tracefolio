@@ -25,6 +25,7 @@ class ResolvedConfig:
     author_emails: frozenset[str] = field(default_factory=frozenset, repr=False)
     local_state_checkout: Path | None = field(default=None, repr=False)
     github_user_id: int | None = field(default=None, repr=False)
+    github_login: str | None = field(default=None, repr=False)
 
 
 def reject_links(path: Path) -> None:
@@ -170,22 +171,32 @@ def load_config_set(config_paths: list[Path]) -> ResolvedConfig:
         raise TracefolioError("unsafe_root")
     locators = {}
     private_values = [str(state), *(str(p) for p in paths)]
-    identities = _array(registry.owner.author_emails_env)
-    github_user_id = _optional_positive_int(registry.owner.github_user_id_env)
+    identities = list(registry.owner.author_emails) + _array(registry.owner.author_emails_env)
+    github_user_id = (
+        registry.owner.github_user_id
+        if registry.owner.github_user_id is not None
+        else _optional_positive_int(registry.owner.github_user_id_env)
+    )
+    github_login = registry.owner.github_login
     private_values.extend(identities)
-    extra_redactions = _array(registry.privacy.redact_values_env, min_length=4)
+    extra_redactions = (
+        list(registry.privacy.redact_values)
+        + _array(registry.privacy.redact_values_env, min_length=4)
+    )
     private_values.extend(extra_redactions)
     source_roots = []
     for project in projects:
         if not project.enabled:
             continue
         for source in project.sources:
-            if source.kind == "github_public":
-                value = _binding(source.repository_env)
+            if source.is_github:
+                value = source.repository or _binding(source.repository_env)
                 if not REPOSITORY.fullmatch(value) or value.split("/")[1] in {".", ".."}:
                     raise TracefolioError("invalid_repository")
             else:
-                root = _absolute(_binding(source.root_env))
+                raw_root = source.root_path or _binding(source.root_env)
+                reject_links(Path(raw_root))
+                root = _absolute(raw_root)
                 if not root.is_dir() or root.is_relative_to(checkout):
                     raise TracefolioError("unsafe_root")
                 source_roots.append(root)
@@ -201,7 +212,7 @@ def load_config_set(config_paths: list[Path]) -> ResolvedConfig:
     policy = PrivacyPolicy(tuple(v for v in private_values if v), epoch)
     return ResolvedConfig(registry, state, paths, locators, policy,
                           frozenset(v.casefold() for v in identities), local_checkout,
-                          github_user_id)
+                          github_user_id, github_login)
 
 
 def validate_export_path(config: ResolvedConfig, path: Path) -> Path:
@@ -209,7 +220,7 @@ def validate_export_path(config: ResolvedConfig, path: Path) -> Path:
     checkout = Path(__file__).resolve().parents[2]
     roots = [Path(value) for key, value in config.locators.items()
              if any(p.project_id == key[0] and any(s.source_id == key[1] and
-                    s.kind != "github_public" for s in p.sources)
+                    not s.is_github for s in p.sources)
                     for p in config.registry.projects)]
     reject_links(Path(path))
     if config.local_state_checkout:

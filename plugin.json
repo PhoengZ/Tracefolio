@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tracefolio",
+  "version": "0.2.0",
+  "description": "Cross-platform AI agent plugin and MCP server for evidence-backed work portfolios, GitHub OAuth, local directory evidence, Round 2+ editing, and 1-page ATS resumes.",
+  "license": "MIT",
+  "homepage": "https://github.com/PhoengZ/Tracefolio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PhoengZ/Tracefolio"
+  }
+}

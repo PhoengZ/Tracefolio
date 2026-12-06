@@ -43,6 +43,9 @@ class AnalysisLedger(StrictModel):
     analysis_exclusions: dict[str, str] = Field(default_factory=dict)
     reconciliation_sources: list[str] = Field(default_factory=list)
     review_evidence_by_work: dict[str, list[str]] = Field(default_factory=dict)
+    superseded_evidence: dict[str, str] = Field(default_factory=dict)
+    retracted_evidence: dict[str, str] = Field(default_factory=dict)
+    edit_history: list[dict] = Field(default_factory=list)
 
     def coverage(self):
         sources = [s.model_copy(deep=True) for state in self.sources.values()
@@ -257,9 +260,24 @@ class StateStore:
             raise TracefolioError("unknown_source")
         return SourceRequest(project_id, source, self.config.locators[(project_id, source_id)],
                              self.config.registry.limits, self.config.policy,
-                             self.config.author_emails, self.config.github_user_id)
+                             self.config.author_emails, self.config.github_user_id,
+                             self.config.github_login)
 
     def publish(self, project_id, expected_base, project, works, ledger, *, proposal_digest=None):
+        with self.lock(project_id):
+            return self.publish_locked(
+                project_id,
+                expected_base,
+                project,
+                works,
+                ledger,
+                proposal_digest=proposal_digest,
+            )
+
+    def publish_locked(
+        self, project_id, expected_base, project, works, ledger, *, proposal_digest=None
+    ):
+        """Publish a new immutable generation while the caller already holds ``self.lock(project_id)``."""
         work_ids = [work.work_id for work in works]
         if (project.project_id != project_id
                 or any(work.project_id != project_id for work in works)
@@ -270,23 +288,22 @@ class StateStore:
         ProjectRecord.model_validate(project.model_dump())
         for work in works:
             WorkRecord.model_validate(work.model_dump())
-        with self.lock(project_id):
-            current = self.read_state(project_id)
-            if proposal_digest and proposal_digest in current.accepted_proposals:
-                return PublicationResult("noop", current.accepted_proposals[proposal_digest])
-            if (current.current_generation_id != expected_base
-                    or current.collection_revision != ledger.collection_revision):
-                raise TracefolioError("stale_proposal")
-            generation = "gen-" + uuid.uuid4().hex
-            base = ("projects", logical_id(project_id), "generations", generation)
-            self._atomic_json(self._path(*base, "project.json"), project.model_dump(mode="json"))
-            for work in works:
-                self._atomic_json(self._path(*base, "works", work.work_id + ".json"),
-                                  work.model_dump(mode="json"))
-            ledger.current_generation_id = generation
-            if proposal_digest:
-                ledger.accepted_proposals[proposal_digest] = generation
-            # Pending analysis and semantic generation become visible via one pointer.
-            self.save_state(project_id, ledger)
-            return PublicationResult("published", generation)
+        current = self.read_state(project_id)
+        if proposal_digest and proposal_digest in current.accepted_proposals:
+            return PublicationResult("noop", current.accepted_proposals[proposal_digest])
+        if (current.current_generation_id != expected_base
+                or current.collection_revision != ledger.collection_revision):
+            raise TracefolioError("stale_proposal")
+        generation = "gen-" + uuid.uuid4().hex
+        base = ("projects", logical_id(project_id), "generations", generation)
+        self._atomic_json(self._path(*base, "project.json"), project.model_dump(mode="json"))
+        for work in works:
+            self._atomic_json(self._path(*base, "works", work.work_id + ".json"),
+                              work.model_dump(mode="json"))
+        ledger.current_generation_id = generation
+        if proposal_digest:
+            ledger.accepted_proposals[proposal_digest] = generation
+        # Pending analysis and semantic generation become visible via one pointer.
+        self.save_state(project_id, ledger)
+        return PublicationResult("published", generation)
 

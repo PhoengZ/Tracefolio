@@ -1,0 +1,7 @@
+{
+  "name": "tracefolio",
+  "version": "0.2.0",
+  "description": "Evidence-backed work portfolio and 1-page ATS resume plugin with GitHub OAuth, local directory linking, and Round 2+ evidence editing.",
+  "license": "MIT",
+  "repository": "https://github.com/PhoengZ/Tracefolio"
+}

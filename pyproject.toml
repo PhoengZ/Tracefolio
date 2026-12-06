@@ -4,17 +4,29 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tracefolio"
-version = "0.1.0"
-description = "Evidence-backed work knowledge for LLM harnesses"
+version = "0.2.0"
+description = "Cross-platform AI agent plugin and MCP server for evidence-backed work portfolios and resumes"
+readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2,<3", "pypdf>=5,<7"]
+dependencies = [
+    "pydantic>=2,<3",
+    "pypdf>=5,<7",
+    "PyYAML>=6,<7",
+    "mcp>=1.9,<3",
+    "keyring>=25,<26",
+]
+
+[project.urls]
+Homepage = "https://github.com/PhoengZ/Tracefolio"
+Repository = "https://github.com/PhoengZ/Tracefolio"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.8"]
 resume = ["rendercv[full]"]
 
 [project.scripts]
-tracefolio = "tracefolio.cli:main"
+tracefolio-mcp = "tracefolio.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,24 +1,11 @@
 from __future__ import annotations
 
-import importlib.util
-import json
 import struct
 import zlib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPT_PATH = ROOT / "tools" / "check_resume_layout.py"
-
-
-def _load_checker():
-    spec = importlib.util.spec_from_file_location("check_resume_layout", SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    import sys
-
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+from tracefolio import resume as checker
+from tracefolio.workspace import Workspace
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -101,7 +88,6 @@ def _write_synthetic_png(
 
 
 def test_balanced_one_page_resume_passes(tmp_path: Path) -> None:
-    checker = _load_checker()
     # 100 px/in synthetic US-Letter canvas: 850 x 1100
     # Top = 45 px (0.45 in), Bottom = 50 px (0.50 in), ratio = 1.11x, delta = +0.05 in
     _write_synthetic_png(
@@ -122,7 +108,6 @@ def test_balanced_one_page_resume_passes(tmp_path: Path) -> None:
 
 
 def test_bottom_whitespace_asymmetry_fails_with_clear_recommendation(tmp_path: Path) -> None:
-    checker = _load_checker()
     # Mirrors observed bug: top=0.36in, bottom=1.19in -> ratio=3.31x
     _write_synthetic_png(
         tmp_path / "Candidate_CV_1.png",
@@ -140,7 +125,6 @@ def test_bottom_whitespace_asymmetry_fails_with_clear_recommendation(tmp_path: P
 
 
 def test_moderate_bottom_excess_recommends_calibration(tmp_path: Path) -> None:
-    checker = _load_checker()
     # top=0.38in, bottom=0.75in -> delta=+0.37in (< 0.55in), ratio=1.97x
     _write_synthetic_png(
         tmp_path / "Candidate_CV_1.png",
@@ -155,7 +139,6 @@ def test_moderate_bottom_excess_recommends_calibration(tmp_path: Path) -> None:
 
 
 def test_two_page_output_fails_tighten_to_one_page(tmp_path: Path) -> None:
-    checker = _load_checker()
     _write_synthetic_png(tmp_path / "Candidate_CV_1.png", width=85, height=110, ink_box=(5, 5, 80, 105))
     _write_synthetic_png(tmp_path / "Candidate_CV_2.png", width=85, height=110, ink_box=(5, 5, 80, 30))
 
@@ -166,7 +149,6 @@ def test_two_page_output_fails_tighten_to_one_page(tmp_path: Path) -> None:
 
 
 def test_bottom_crowding_and_top_crowding_are_rejected(tmp_path: Path) -> None:
-    checker = _load_checker()
     crowded_bottom = _write_synthetic_png(
         tmp_path / "bottom_tight.png",
         width=850,
@@ -188,7 +170,6 @@ def test_bottom_crowding_and_top_crowding_are_rejected(tmp_path: Path) -> None:
 
 
 def test_stdlib_png_decoder_handles_all_filters_and_rgba(tmp_path: Path) -> None:
-    checker = _load_checker()
     expected_box = (12, 18, 70, 92)
     for color_type in (2, 6):
         for filter_type in (0, 1, 2, 3, 4):
@@ -204,15 +185,116 @@ def test_stdlib_png_decoder_handles_all_filters_and_rgba(tmp_path: Path) -> None
             assert (w, h, bbox) == (85, 110, expected_box)
 
 
-def test_cli_json_output_and_exit_code(tmp_path: Path, capsys) -> None:
-    checker = _load_checker()
-    ok_dir = tmp_path / "ok"
-    ok_dir.mkdir()
-    _write_synthetic_png(ok_dir / "CV_1.png", width=850, height=1100, ink_box=(45, 45, 805, 1052))
+def test_profile_and_render_resume_with_layout_check(tmp_path: Path) -> None:
+    ws = Workspace.open(tmp_path / "tf-home")
+    assert checker.get_profile(ws)["exists"] is False
+    saved = checker.save_profile(ws, {"basics": {"name": "Synthetic Candidate"}})
+    assert saved["status"] == "saved"
+    assert checker.get_profile(ws)["profile"]["basics"]["name"] == "Synthetic Candidate"
 
-    code = checker.main([str(ok_dir), "--json"])
-    assert code == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "PASS"
-    assert payload["top_in"] == 0.45
-    assert payload["bottom_in"] == 0.48
+    def fake_runner(yaml_path: Path, out_dir: Path) -> tuple[int, str]:
+        assert yaml_path.exists()
+        (out_dir / "CV.pdf").write_bytes(b"%PDF-1.4\n")
+        _write_synthetic_png(out_dir / "CV_1.png", width=850, height=1100, ink_box=(45, 45, 805, 1052))
+        return 0, ""
+
+    result = checker.render_resume(
+        ws,
+        role_slug="AI-Engineer",
+        rendercv_yaml="cv:\n  name: Synthetic Candidate\n",
+        runner=fake_runner,
+    )
+    assert result["status"] == "rendered"
+    assert result["layout"]["status"] == "PASS"
+    assert result["layout"]["top_in"] == 0.45
+    assert result["layout"]["bottom_in"] == 0.48
+
+    checked = checker.check_layout_for_role(ws, role_slug="AI-Engineer")
+    assert checked["status"] == "PASS"
+
+    # Re-rendering after a 2-page spill must clean stale page-2 PNG before checking layout
+    out_dir = ws.resumes_dir / "Resume-AI-Engineer"
+    _write_synthetic_png(out_dir / "CV_2.png", width=850, height=1100, ink_box=(45, 45, 805, 300))
+    rerendered = checker.render_resume(
+        ws,
+        role_slug="AI-Engineer",
+        rendercv_yaml="cv:\n  name: Synthetic Candidate\n",
+        runner=fake_runner,
+    )
+    assert rerendered["layout"]["status"] == "PASS"
+    assert rerendered["layout"]["png_count"] == 1
+
+
+def test_render_resume_page_size_mismatch_and_missing_rendercv(tmp_path: Path, monkeypatch) -> None:
+    import builtins
+
+    import pytest
+
+    from tracefolio.errors import TracefolioError
+
+    ws = Workspace.open(tmp_path / "tf-home")
+    with pytest.raises(TracefolioError, match="invalid_yaml"):
+        checker.render_resume(
+            ws,
+            role_slug="SWE",
+            rendercv_yaml="cv:\n  name: Test\ndesign:\n  page:\n    size: a4\n",
+            page_size="us-letter",
+        )
+
+    real_import = builtins.__import__
+
+    def block_rendercv(name, *args, **kwargs):
+        if name == "rendercv":
+            raise ImportError("No module named 'rendercv'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_rendercv)
+    with pytest.raises(TracefolioError, match="rendercv_not_installed"):
+        checker.render_resume(
+            ws,
+            role_slug="SWE",
+            rendercv_yaml="cv:\n  name: Test\n",
+        )
+
+
+def test_real_rendercv_invocation_when_installed(tmp_path: Path) -> None:
+    import pytest
+
+    pytest.importorskip("rendercv")
+    ws = Workspace.open(tmp_path / "tf-home")
+    sample_yaml = """\
+cv:
+  name: Synthetic Candidate
+  location: Bangkok, Thailand
+  email: candidate@example.com
+  sections:
+    EXPERIENCE:
+      - company: Example Corp
+        position: Software Engineer
+        location: Remote
+        start_date: 2025-01
+        end_date: present
+        highlights:
+          - "**Architecture:** Built deterministic MCP evidence tools."
+design:
+  theme: harvard
+  page:
+    size: us-letter
+    top_margin: 0.42in
+    bottom_margin: 0.42in
+    left_margin: 0.45in
+    right_margin: 0.45in
+    show_footer: false
+    show_top_note: false
+  templates:
+    experience_entry:
+      main_column: "**COMPANY** — *POSITION* (LOCATION)\\nSUMMARY\\nHIGHLIGHTS"
+locale:
+  language: english
+  present: Present
+"""
+    res = checker.render_resume(ws, role_slug="Real-Render-Check", rendercv_yaml=sample_yaml)
+    assert res["status"] == "rendered"
+    assert len(res["pdf_files"]) == 1
+    assert len(res["png_files"]) == 1
+    assert res["layout"]["png_count"] == 1

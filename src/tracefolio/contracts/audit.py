@@ -65,7 +65,7 @@ class ComponentAuthorship(StrictModel):
 
 class SourceAuthorshipAudit(StrictModel):
     source_id: Id
-    kind: Literal["local_git", "local_directory", "github_public"]
+    kind: Literal["local_git", "local_directory", "github", "github_public"]
     pinned_revision: str | None = None
     assessment: SourceAssessment
     self_commits: int = Field(default=0, ge=0)

@@ -1,5 +1,5 @@
 class TracefolioError(Exception):
-    """Only logical, non-sensitive messages may cross the CLI boundary."""
+    """Only logical, non-sensitive messages may cross the MCP boundary."""
 
     def __init__(self, code: str, safe_message: str = "Operation could not be completed.",
                  exit_code: int = 2):
