@@ -32,10 +32,13 @@ class FakeKeyring:
         self.store.pop((service, key), None)
 
 
-def test_oauth_requires_configured_client_id(monkeypatch):
+def test_oauth_default_client_id_and_placeholder_guard(monkeypatch):
+    from tracefolio.auth.github_oauth import DEFAULT_GITHUB_CLIENT_ID, resolve_client_id
+
     monkeypatch.delenv("TRACEFOLIO_GITHUB_CLIENT_ID", raising=False)
+    assert resolve_client_id() == DEFAULT_GITHUB_CLIENT_ID
     with pytest.raises(TracefolioError, match="github_oauth_not_configured"):
-        start_device_flow(open_browser=False)
+        start_device_flow(client_id="PLACEHOLDER_UNCONFIGURED", open_browser=False)
 
 
 def test_oauth_device_flow_public_first_keyring_and_identity_sync(tmp_path: Path, monkeypatch):

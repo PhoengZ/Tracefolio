@@ -8,7 +8,7 @@
       "name": "tracefolio",
       "source": "./",
       "description": "Evidence-backed work portfolio and 1-page ATS resume plugin with GitHub OAuth, local directory linking, and Round 2+ evidence editing.",
-      "version": "0.2.2"
+      "version": "0.2.3"
     }
   ]
 }

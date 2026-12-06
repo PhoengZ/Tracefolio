@@ -49,10 +49,7 @@ Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and an
     "mcpServers": {
       "tracefolio": {
         "command": "uvx",
-        "args": ["--from", "git+https://github.com/PhoengZ/Tracefolio", "tracefolio-mcp"],
-        "env": {
-          "TRACEFOLIO_GITHUB_CLIENT_ID": "<your-public-oauth-client-id>"
-        }
+        "args": ["--from", "git+https://github.com/PhoengZ/Tracefolio", "tracefolio-mcp"]
       }
     }
   }
@@ -65,20 +62,11 @@ Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and an
   python -m pip install -e ".[dev,resume]"
   ```
 
-### 2. Configure GitHub OAuth (2-Minute Free Setup)
+### 2. Connect GitHub via OAuth (Zero Setup Required)
 
-Tracefolio uses **GitHub OAuth Device Flow** (free, no server, no `client_secret`):
+Tracefolio ships with a built-in public **GitHub OAuth Device Flow** app (RFC 8628 — free, no hosted server, no `client_secret`). Simply run `/tracefolio:setup` or `/tracefolio:portfolio-onboarding` in chat, enter the one-time 8-character code at `https://github.com/login/device`, and authorize access.
 
-1. On GitHub, go to **Settings → Developer settings → OAuth Apps → New OAuth App**.
-2. Fill in any name (e.g. `Tracefolio Local`) and homepage URL (`https://github.com/PhoengZ/Tracefolio`), and check **"Enable Device Flow"**.
-3. Copy the public **Client ID** and set `TRACEFOLIO_GITHUB_CLIENT_ID` in your persistent user environment or your MCP host's `env` block (or set `GITHUB_TOKEN` for headless/CI environments):
-   ```powershell
-   # Current shell session:
-   $env:TRACEFOLIO_GITHUB_CLIENT_ID = "<your-public-oauth-client-id>"
-   # Persist for GUI MCP hosts on Windows:
-   [Environment]::SetEnvironmentVariable("TRACEFOLIO_GITHUB_CLIENT_ID", "<your-public-oauth-client-id>", "User")
-   ```
-   *(POSIX shells: add `export TRACEFOLIO_GITHUB_CLIENT_ID="<your-public-oauth-client-id>"` to `~/.zshrc` or `~/.bashrc`, or place it under `"env"` in your MCP config.)*
+*(Optional override for self-hosted forks or headless CI: you can override the public Client ID via `TRACEFOLIO_GITHUB_CLIENT_ID`, or supply a personal token via `GITHUB_TOKEN`.)*
 
 ## Using Tracefolio in Chat
 

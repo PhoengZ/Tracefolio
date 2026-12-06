@@ -25,7 +25,7 @@ from ..errors import TracefolioError
 
 _LOGGER = logging.getLogger("tracefolio.auth")
 
-DEFAULT_GITHUB_CLIENT_ID = "PLACEHOLDER_TRACEFOLIO_GITHUB_CLIENT_ID"
+DEFAULT_GITHUB_CLIENT_ID = "Ov23ctyN3T5eCdLuyvfR"
 PUBLIC_SCOPES = ("read:user", "user:email", "public_repo")
 PRIVATE_SCOPES = ("read:user", "user:email", "repo")
 
