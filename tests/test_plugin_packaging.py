@@ -25,6 +25,7 @@ def _split_frontmatter(path: Path) -> tuple[dict, str]:
 def test_cross_platform_manifests_present_and_consistent():
     required_manifests = [
         ROOT / "plugin.json",
+        ROOT / "mcp.json",
         ROOT / ".claude-plugin" / "plugin.json",
         ROOT / ".claude-plugin" / "marketplace.json",
         ROOT / ".cursor-plugin" / "plugin.json",
@@ -40,8 +41,8 @@ def test_cross_platform_manifests_present_and_consistent():
     claude_entries = {p.name for p in (ROOT / ".claude-plugin").iterdir()}
     assert claude_entries == {"plugin.json", "marketplace.json"}
 
-    # MCP configs across Antigravity and Claude/Cursor both target GitHub-backed uvx tracefolio-mcp
-    for mcp_path in (ROOT / "mcp_config.json", ROOT / ".mcp.json"):
+    # MCP configs across Agent Plugins 1.0, Antigravity, and Claude/Cursor target GitHub-backed uvx tracefolio-mcp
+    for mcp_path in (ROOT / "mcp.json", ROOT / "mcp_config.json", ROOT / ".mcp.json"):
         cfg = json.loads(mcp_path.read_text(encoding="utf-8"))
         server = cfg["mcpServers"]["tracefolio"]
         assert server["command"] == "uvx"
@@ -50,6 +51,9 @@ def test_cross_platform_manifests_present_and_consistent():
             "git+https://github.com/PhoengZ/Tracefolio",
             "tracefolio-mcp",
         ]
+    agent_mcp = json.loads((ROOT / "mcp.json").read_text(encoding="utf-8"))
+    assert agent_mcp["$schema"] == "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+    assert agent_mcp["mcpServers"]["tracefolio"]["type"] == "stdio"
 
     # Root plugin.json complies with Open Agent Plugin schema metadata
     root_manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))

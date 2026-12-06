@@ -6,7 +6,7 @@ Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and an
 
 ## Key Features
 
-- **Cross-Platform Plugin Standard:** Ships root `plugin.json` (Open Agent Plugin v1.0 / Antigravity), `.claude-plugin/plugin.json` + `marketplace.json` (Claude Code), `.cursor-plugin/plugin.json` (Cursor), `.mcp.json` / `mcp_config.json`, modular `skills/*/SKILL.md`, slash commands in `commands/*.md`, and `rules/AGENTS.md`.
+- **Cross-Platform Plugin Standard:** Ships root `plugin.json` + `mcp.json` (Open Agent Plugin v1.0 / Antigravity), `.claude-plugin/plugin.json` + `marketplace.json` (Claude Code), `.cursor-plugin/plugin.json` (Cursor), `.mcp.json` / `mcp_config.json`, modular `skills/*/SKILL.md`, slash commands in `commands/*.md`, and `rules/AGENTS.md`.
 - **Zero-Backend GitHub OAuth (Public-First, Private Opt-In):** Uses **GitHub OAuth Device Flow (RFC 8628)** with no `client_secret` and zero hosted backend. Tokens stay strictly in your **OS Keyring** (Windows Credential Manager / macOS Keychain / Linux Secret Service) and never enter LLM prompts. Automatically syncs your GitHub account ID and verified emails for authorship auditing.
 - **Dynamic Local Directory Linking:** Tell your agent to link any local folder (`source_connect_directory`) — automatically detects `local_git` vs `local_directory` with path-traversal, symlink, and system-root guards. No manual env vars or binding files required.
 - **Round 2+ Editable Evidence & Confirmed Work Amendments:** Confirmed works in Round 1 can be refined anytime in Round 2+ (`evidence_edit`): add/update/retract owner-verified `measurement` or `user_note` evidence, or amend, confirm, reopen, or remove works while preserving every prior generation as an immutable audit trail.
@@ -16,7 +16,20 @@ Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and an
 
 ### Prerequisites
 - Python 3.12+ and Git
-- [`uv`](https://docs.astral.sh/uv/) (provides `uvx` for zero-install MCP execution)
+- [`uv`](https://docs.astral.sh/uv/) (required on your `PATH` so AI hosts can launch `tracefolio-mcp` via `uvx` automatically):
+  - **Windows (PowerShell):**
+    ```powershell
+    winget install astral-sh.uv
+    # or:
+    powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+    ```
+  - **macOS / Linux:**
+    ```bash
+    brew install uv
+    # or:
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    ```
+  *(Restart your terminal or AI host after installing `uv` so `uvx` is available on `PATH`.)*
 
 ### 1. Install the Plugin
 
