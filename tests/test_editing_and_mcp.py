@@ -415,3 +415,90 @@ def test_evidence_edit_redacts_secrets_and_strips_code_only_metrics_on_retract(t
         {"action": "amend_work", "project_id": "svc", "work_id": "svc-work", "title": "Service Clean"},
     )
     assert re_amend["status"] == "amended"
+
+
+def test_read_evidence_backward_compat_and_tamper_detection(tmp_path):
+    """Legacy evidence files without supersedes_evidence_id/evidence_type pass integrity checks,
+    v0.2.3 files with explicit supersedes_evidence_id=None also pass, and tampering still fails."""
+    import pytest
+
+    from tracefolio.contracts.routes import Limits, SourceRoute
+    from tracefolio.errors import TracefolioError
+    from tracefolio.privacy import PrivacyPolicy
+    from tracefolio.sources.base import SourceRequest, digest, evidence
+    from tracefolio.state import StateStore
+    from tracefolio.workspace import Workspace
+
+    home = tmp_path / "tracefolio_home"
+    ws = Workspace.open(home=home)
+    store = StateStore.open(ws.resolve_config())
+
+    def _write_raw(body: dict) -> str:
+        h = digest(body)
+        eid = "ev-" + h
+        payload = dict(body, evidence_id=eid, content_digest=h)
+        store._atomic_json(store._path("evidence", eid + ".json"), payload)
+        return eid
+
+    base_fields = {
+        "schema_version": "1.0.0",
+        "language": "en",
+        "project_id": "legacy-proj",
+        "source_id": "main",
+        "origin": "snapshot",
+        "revision": "abc123",
+        "source_relative_path": "app.py",
+        "payload": "print('hello')",
+        "attribution": "self",
+        "completeness": "complete",
+        "redactions": [],
+        "normalization": None,
+        "cells": [],
+    }
+
+    # 1. Pre-v0.2.3 file (has evidence_type, omits supersedes_evidence_id)
+    pre_023_body = dict(base_fields, evidence_type="code")
+    pre_023_id = _write_raw(pre_023_body)
+    rec1 = store.read_evidence(pre_023_id)
+    assert rec1.evidence_id == pre_023_id
+    assert rec1.supersedes_evidence_id is None
+    assert rec1.evidence_type == "code"
+
+    # Re-collecting identical content yields the exact same ID and put_evidence is idempotent
+    req = SourceRequest(
+        project_id="legacy-proj",
+        source=SourceRoute(
+            source_id="main",
+            kind="local_directory",
+            root_path=str(tmp_path),
+            include_paths=["*.py"],
+        ),
+        locator=str(tmp_path),
+        limits=Limits(),
+        policy=PrivacyPolicy(),
+    )
+    rebuilt = evidence(req, "abc123", "app.py", "print('hello')", origin="snapshot", attribution="self")
+    assert rebuilt.evidence_id == pre_023_id
+    store.put_evidence(rebuilt)
+
+    # 2. Even older file (omits both supersedes_evidence_id and evidence_type)
+    oldest_id = _write_raw(base_fields)
+    rec2 = store.read_evidence(oldest_id)
+    assert rec2.evidence_id == oldest_id
+    assert rec2.evidence_type == "code"
+    assert rec2.supersedes_evidence_id is None
+
+    # 3. v0.2.3 file (explicit supersedes_evidence_id: None included in digest)
+    v023_body = dict(base_fields, evidence_type="code", supersedes_evidence_id=None)
+    v023_id = _write_raw(v023_body)
+    rec3 = store.read_evidence(v023_id)
+    assert rec3.evidence_id == v023_id
+    assert rec3.supersedes_evidence_id is None
+
+    # 4. Tampering with a legacy file still triggers evidence_integrity
+    tampered_path = store._path("evidence", pre_023_id + ".json")
+    tampered = json.loads(tampered_path.read_text(encoding="utf-8"))
+    tampered["payload"] = "print('tampered')"
+    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(TracefolioError, match="evidence_integrity"):
+        store.read_evidence(pre_023_id)

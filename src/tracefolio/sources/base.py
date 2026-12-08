@@ -69,6 +69,25 @@ def digest(value) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
+def evidence_storage_dict(record: EvidenceRecord) -> dict:
+    """Canonical JSON representation for evidence hashing and persistence.
+
+    Omit optional `supersedes_evidence_id` when None so content-addressed IDs
+    remain backward-compatible with pre-v0.2.3 evidence records.
+    """
+    data = record.model_dump(mode="json")
+    if data.get("supersedes_evidence_id") is None:
+        data.pop("supersedes_evidence_id", None)
+    return data
+
+
+def evidence_digest_body(record: EvidenceRecord) -> dict:
+    return {
+        k: v for k, v in evidence_storage_dict(record).items()
+        if k not in {"evidence_id", "content_digest"}
+    }
+
+
 @dataclass(repr=False)
 class SourceRequest:
     project_id: str
@@ -121,7 +140,7 @@ def evidence(request: SourceRequest, revision: str, path: str | None, payload: s
             "completeness": completeness, "normalization": normalization, "cells": cells or []}
     record = EvidenceRecord(evidence_id="pending", content_digest="pending",
                             redactions=clean.redactions, **body)
-    hashed = digest(record.model_dump(mode="json", exclude={"evidence_id", "content_digest"}))
+    hashed = digest(evidence_digest_body(record))
     record.evidence_id = "ev-" + hashed
     record.content_digest = hashed
     return record

@@ -21,7 +21,7 @@ from .contracts.evidence import EvidenceRecord
 from .contracts.knowledge import Claim, Provenance, Skill, WorkRecord
 from .errors import TracefolioError
 from .privacy import sanitize_text
-from .sources.base import digest
+from .sources.base import digest, evidence_digest_body
 from .state import StateStore, logical_id, work_evidence_refs
 
 
@@ -88,7 +88,7 @@ def _build_user_evidence(
         "supersedes_evidence_id": supersedes_evidence_id,
     }
     record = EvidenceRecord(evidence_id="pending", content_digest="pending", **body)
-    hashed = digest(record.model_dump(mode="json", exclude={"evidence_id", "content_digest"}))
+    hashed = digest(evidence_digest_body(record))
     record.evidence_id = "ev-" + hashed
     record.content_digest = hashed
     return record

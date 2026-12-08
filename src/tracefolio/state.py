@@ -13,9 +13,13 @@ from .contracts.knowledge import ProjectRecord, WorkRecord
 from .contracts.packets import InvestigationPacket
 from .errors import TracefolioError
 from .privacy import secure_private_root
-from .sources.base import SourceRequest, digest
+from .sources.base import SourceRequest, digest, evidence_digest_body, evidence_storage_dict
 
 ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_LEGACY_EVIDENCE_OMITTABLE_DEFAULTS = {
+    "supersedes_evidence_id": None,
+    "evidence_type": "code",
+}
 
 
 def logical_id(value):
@@ -214,14 +218,13 @@ class StateStore:
             raise TracefolioError("state_integrity", exit_code=4) from None
 
     def put_evidence(self, record):
-        data = record.model_dump(mode="json")
-        expected = digest({k: v for k, v in data.items()
-                           if k not in {"evidence_id", "content_digest"}})
+        data = evidence_storage_dict(record)
+        expected = digest(evidence_digest_body(record))
         if record.evidence_id != "ev-" + expected or record.content_digest != expected:
             raise TracefolioError("evidence_integrity")
         path = self._path("evidence", logical_id(record.evidence_id) + ".json")
         if path.exists():
-            if self._read_json(path) != data:
+            if self._read_json(path) != data and self.read_evidence(record.evidence_id) != record:
                 raise TracefolioError("evidence_collision", exit_code=4)
             return
         self._atomic_json(path, data)
@@ -232,9 +235,24 @@ class StateStore:
             record = EvidenceRecord.model_validate(data)
         except ValidationError:
             raise TracefolioError("evidence_integrity", exit_code=4) from None
-        expected = digest({k: v for k, v in record.model_dump(mode="json").items()
-                           if k not in {"evidence_id", "content_digest"}})
-        if record.evidence_id != evidence_id or evidence_id != "ev-" + expected:
+        full = {
+            k: v for k, v in record.model_dump(mode="json").items()
+            if k not in {"evidence_id", "content_digest"}
+        }
+        missing = full.keys() - data.keys()
+        if missing and all(
+            k in _LEGACY_EVIDENCE_OMITTABLE_DEFAULTS
+            and full[k] == _LEGACY_EVIDENCE_OMITTABLE_DEFAULTS[k]
+            for k in missing
+        ):
+            expected = digest({k: v for k, v in full.items() if k in data})
+        else:
+            expected = digest(full)
+        if (
+            record.evidence_id != evidence_id
+            or record.content_digest != expected
+            or evidence_id != "ev-" + expected
+        ):
             raise TracefolioError("evidence_integrity", exit_code=4)
         return record
 
