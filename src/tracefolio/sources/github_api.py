@@ -18,14 +18,24 @@ from dataclasses import dataclass, field
 from urllib.parse import quote, urlencode
 
 from ..auth.github_oauth import GITHUB_API_BASE, get_github_token
-from ..authorship import classify_commit_attribution, index_github_public_paths
+from ..authorship import (
+    classify_commit_attribution,
+    update_github_public_paths_incremental,
+)
 from ..contracts.common import to_utc
 from ..contracts.evidence import CollectionResult, ContextResult, SourceCursor
 from ..errors import TracefolioError
 from ..privacy import path_allowed
 from ..private_config import REPOSITORY
 from ..semantic import semantic_outline_payload
-from .base import ContextRequest, SourceRequest, canonical, coverage, evidence
+from .base import (
+    ContextRequest,
+    SourceRequest,
+    canonical,
+    coverage,
+    evidence,
+    is_permanent_content_error,
+)
 from .notebooks import filter_changed_cells, normalize_text
 from .pdfs import is_document_artifact
 
@@ -337,7 +347,12 @@ class GitHubApiProvider:
                         "last_activity_at": last_at,
                         "activity_source": src,
                     })
-            return CollectionResult(cursor=cursor, coverage=coverage(req, current, True))
+            skipped_lims = sorted(set(cursor.skipped.values()))
+            return CollectionResult(
+                cursor=cursor,
+                coverage=coverage(req, current, not skipped_lims, skipped_lims),
+                fast_path=True,
+            )
         target = previous.target if (previous.target and previous.pending) else current
         limitations, records, invalidated = [], [], []
         tree_data = self._get(req, prefix + "/git/trees/" + target, {"recursive": "1"}).data
@@ -363,34 +378,54 @@ class GitHubApiProvider:
         if previous.target == target and previous.pending:
             names = [p for p in previous.pending if p in tree_blobs]
             inventory = dict(previous.inventory)
+            skipped = {p: r for p, r in previous.skipped.items() if p in tree_blobs}
         else:
             names = [p for p, (sha, _) in sorted(tree_blobs.items()) if baseline.get(p) != sha]
             inventory = {p: sha for p, (sha, _) in tree_blobs.items() if baseline.get(p) == sha}
+            skipped = {
+                p: r
+                for p, r in previous.skipped.items()
+                if p in tree_blobs and baseline.get(p) == tree_blobs[p][0]
+            }
 
         selected = names[:req.limits.max_files_per_source]
-        path_index = (
-            index_github_public_paths(
+        if selected and (req.owner_emails or req.owner_github_id is not None):
+            path_attributions, authorship_mode = update_github_public_paths_incremental(
                 self,
                 req,
+                previous.authorship_head,
                 target,
-                sorted(tree_blobs),
-                detailed_components=False,
+                tree_paths=sorted(tree_blobs),
+                selected_paths=selected,
+                previous_mode=previous.authorship_mode,
+                previous_attributions=previous.path_attributions,
+                prefix=prefix,
             )
-            if selected and (req.owner_emails or req.owner_github_id is not None)
-            else None
-        )
+            authorship_head = target
+        else:
+            path_attributions = {
+                p: v for p, v in previous.path_attributions.items() if p in tree_blobs
+            }
+            authorship_mode = previous.authorship_mode
+            authorship_head = previous.authorship_head
+
         retry = []
         for idx, path in enumerate(selected):
             blob_sha, size = tree_blobs[path]
             try:
                 text, metadata, comp = self._snapshot_blob(req, prefix, blob_sha, path, size)
-                attr = path_index.attribution_for_path(path) if path_index else "unverified"
+                attr = path_attributions.get(path, "unverified")
                 records.append(evidence(req, target, path, text, origin="snapshot",
                                         attribution=attr, completeness=comp, **metadata))
                 inventory[path] = blob_sha
+                skipped.pop(path, None)
                 invalidated.append(path)
             except TracefolioError as error:
                 limitations.append(error.code)
+                if is_permanent_content_error(error.code):
+                    inventory[path] = blob_sha
+                    skipped[path] = error.code
+                    continue
                 if getattr(error, "retry_after", None) is not None:
                     limitations.append(f"retry_after_seconds:{error.retry_after}")
                 retry.append(path)
@@ -402,6 +437,8 @@ class GitHubApiProvider:
         pending = retry + names[len(selected):]
         if not pending:
             for deleted_path in sorted(baseline.keys() - tree_blobs.keys()):
+                if deleted_path in previous.skipped:
+                    continue
                 records.append(evidence(req, "deleted-" + baseline[deleted_path], deleted_path,
                                         "File deleted from source snapshot.", origin="snapshot"))
                 invalidated.append(deleted_path)
@@ -409,6 +446,7 @@ class GitHubApiProvider:
             limitations.append("pending_files")
         if current != target:
             limitations.append("head_changed")
+        limitations.extend(sorted(set(skipped.values())))
         complete = not pending and not limitations and current == target
         first_at, last_at, activity_src = self._activity_bounds(repo, commit_data, previous)
         cursor = SourceCursor(
@@ -418,6 +456,10 @@ class GitHubApiProvider:
             pending=pending,
             inventory=inventory,
             baseline=baseline if pending else {},
+            skipped=skipped,
+            authorship_head=authorship_head,
+            authorship_mode=authorship_mode,
+            path_attributions=path_attributions,
             first_activity_at=first_at,
             last_activity_at=last_at,
             activity_source=activity_src,
@@ -448,7 +490,11 @@ class GitHubApiProvider:
                         "last_activity_at": last_at,
                         "activity_source": src,
                     })
-            return CollectionResult(cursor=cursor, coverage=coverage(req, current, True))
+            return CollectionResult(
+                cursor=cursor,
+                coverage=coverage(req, current, True),
+                fast_path=True,
+            )
         warnings = []
         active = previous.target is not None
         target = previous.target if active else current

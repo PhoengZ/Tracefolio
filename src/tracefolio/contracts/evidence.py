@@ -39,6 +39,11 @@ class SourceCursor(Artifact):
     processed: list[str] = Field(default_factory=list)
     inventory: dict[str, str] = Field(default_factory=dict)
     baseline: dict[str, str] = Field(default_factory=dict)
+    skipped: dict[str, str] = Field(default_factory=dict)
+    file_stats: dict[str, list[int]] = Field(default_factory=dict)
+    authorship_head: str | None = None
+    authorship_mode: Literal["solo_owner", "other_only", "mixed"] | None = None
+    path_attributions: dict[str, str] = Field(default_factory=dict)
     page: int = Field(default=1, ge=1)
     listed_complete: bool = True
     base_head: str | None = None
@@ -56,6 +61,7 @@ class CollectionResult(StrictModel):
     coverage: Coverage
     invalidated_paths: list[str] = Field(default_factory=list)
     changed: bool = False
+    fast_path: bool = False
     warnings: list[str] = Field(default_factory=list)
 
 

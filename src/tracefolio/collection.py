@@ -8,7 +8,7 @@ from .sources.base import digest
 from .sources.github_api import GitHubApiProvider
 from .sources.local_directory import LocalDirectoryProvider
 from .sources.local_git import LocalGitProvider
-from .state import SourceState, StateStore, work_evidence_refs
+from .state import SourceState, StateStore, source_is_settled, work_evidence_refs
 
 
 def provider_for(kind):
@@ -93,6 +93,8 @@ def collect_projects(config, project_ids, *, providers=None, mode=None):
                 invalidated = set(ledger.invalidated_work_ids)
                 changed_paths, changed_sources, count = set(), set(), 0
                 revisited_count = 0
+                source_reports = []
+                all_fast_path = bool(project.sources)
                 for source in project.sources:
                     req = store.source_request(project_id, source.source_id)
                     fingerprint = source_fingerprint(config, project, source)
@@ -110,6 +112,8 @@ def collect_projects(config, project_ids, *, providers=None, mode=None):
                     try:
                         provider = (providers or {}).get(source.kind) or provider_for(source.kind)
                         result = provider.collect_source(req, previous)
+                        if not result.fast_path:
+                            all_fast_path = False
                         if (req.source.collection_mode == "snapshot"
                                 and (old is None or not old.cursor.inventory)):
                             ledger.pending_analysis = [
@@ -121,6 +125,14 @@ def collect_projects(config, project_ids, *, providers=None, mode=None):
                         result.cursor.collection_mode = effective_mode
                         ledger.sources[source.source_id] = SourceState(
                             cursor=result.cursor, coverage=result.coverage, fingerprint=fingerprint)
+                        source_reports.append({
+                            "source_id": source.source_id,
+                            "collection_mode": effective_mode,
+                            "head": result.cursor.head,
+                            "fast_path": result.fast_path,
+                            "pending_count": len(result.cursor.pending),
+                            "skipped_count": len(result.cursor.skipped),
+                        })
                         changed_paths.update((source.source_id, path)
                                              for path in result.invalidated_paths)
                         if "history_reconciled" in result.warnings:
@@ -144,12 +156,20 @@ def collect_projects(config, project_ids, *, providers=None, mode=None):
                                     ledger.pending_analysis.append(record.evidence_id)
                                 changed_paths.add((source.source_id, record.source_relative_path))
                     except Exception as error:  # noqa: BLE001 - isolate unsafe provider errors
+                        all_fast_path = False
                         code = error.code if isinstance(error, TracefolioError) else "source_failed"
                         ledger.sources[source.source_id] = SourceState(
                             cursor=previous or SourceCursor(), fingerprint=fingerprint,
                             errors=[code], coverage=Coverage(state="unavailable",
                                 sources=[SourceCoverage(source_id=source.source_id,
                                     collection_state="unavailable", limitations=[code])]))
+                        source_reports.append({
+                            "source_id": source.source_id,
+                            "collection_mode": effective_mode,
+                            "head": previous.head if previous else None,
+                            "fast_path": False,
+                            "error": code,
+                        })
                 active_sources = {s.source_id for s in project.sources}
                 removed_sources = ledger.sources.keys() - active_sources
                 changed_sources.update(removed_sources)
@@ -194,13 +214,30 @@ def collect_projects(config, project_ids, *, providers=None, mode=None):
                     store.save_state(project_id, ledger)
                 collection_complete = all(s.coverage.state == "complete"
                                           for s in ledger.sources.values())
+                settled = bool(ledger.sources) and all(
+                    source_is_settled(s) for s in ledger.sources.values()
+                )
+                changed = bool(count or revisited_count or changed_paths)
+                needs_analysis = bool(
+                    ledger.pending_analysis
+                    or ledger.invalidated_work_ids
+                    or ledger.reconciliation_sources
+                    or generation is None
+                )
+                skipped_count = sum(len(s.cursor.skipped) for s in ledger.sources.values())
                 reports.append({"project_id": project_id,
                                 "status": "complete" if collection_complete else "partial",
+                                "settled": settled,
+                                "changed": changed,
+                                "fast_path_hit": all_fast_path and not changed,
+                                "needs_analysis": needs_analysis,
+                                "skipped_count": skipped_count,
                                 "new_evidence": count, "revisited_evidence": revisited_count,
                                 "pending_before": pending_before,
                                 "pending_after": len(ledger.pending_analysis),
                                 "invalidated_work_ids": ledger.invalidated_work_ids,
                                 "reconciliation_source_ids": ledger.reconciliation_sources,
+                                "sources": source_reports,
                                 "limitations": sorted({v for s in ledger.sources.values()
                                                        for v in [*s.errors, *(v for c in
                                                            s.coverage.sources

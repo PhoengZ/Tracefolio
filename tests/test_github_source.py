@@ -308,5 +308,191 @@ def test_github_captures_and_backfills_activity_window():
     assert res.cursor.first_activity_at == "2025-09-10T08:00:00Z"
     assert res.cursor.last_activity_at == "2026-03-01T15:45:00Z"
     assert res.cursor.activity_source == "github_repo_and_head_dates"
+    assert res.fast_path is True
+
+
+def test_github_snapshot_permanent_binary_skip_advances_head_and_hits_fast_path():
+    sha1 = "1" * 40
+    sha2 = "2" * 40
+
+    class BinaryTreeGitHub:
+        def __init__(self):
+            self.head = sha1
+            self.main_blob = "blob-main-1"
+            self.calls = []
+
+        def get_json(self, path, params=None):
+            params = params or {}
+            self.calls.append((path, dict(params)))
+            if path == "/repos/example/demo":
+                return ApiResponse({"private": False, "default_branch": "main", "full_name": "example/demo"})
+            if path == "/repos/example/demo/commits/main":
+                return ApiResponse({"sha": self.head})
+            if path == f"/repos/example/demo/git/trees/{self.head}":
+                return ApiResponse({
+                    "sha": self.head,
+                    "truncated": False,
+                    "tree": [
+                        {"path": "main.py", "mode": "100644", "type": "blob", "sha": self.main_blob, "size": 24},
+                        {"path": "assets/data.custombin", "mode": "100644", "type": "blob", "sha": "blob-bin-1", "size": 16},
+                    ],
+                })
+            if path.endswith(f"/git/blobs/{self.main_blob}"):
+                body = f"value = {self.main_blob!r}\n".encode()
+                return ApiResponse({"sha": self.main_blob, "size": len(body), "encoding": "base64",
+                                    "content": base64.b64encode(body).decode()})
+            if path.endswith("/git/blobs/blob-bin-1"):
+                body = b"\x00\x01\x02BINARY_PAYLOAD"
+                return ApiResponse({"sha": "blob-bin-1", "size": len(body), "encoding": "base64",
+                                    "content": base64.b64encode(body).decode()})
+            raise AssertionError(f"Unexpected call: {path} {params}")
+
+    api = BinaryTreeGitHub()
+    snap_req = SourceRequest(
+        "demo",
+        SourceRoute(source_id="code", kind="github_public", collection_mode="snapshot",
+                    repository_env="TRACEFOLIO_DEMO_REPO", include_paths=["**"]),
+        "example/demo", Limits(), PrivacyPolicy(),
+    )
+    provider = GitHubPublicProvider(api)
+
+    # Run 1: binary file is permanently skipped; cursor head advances and pending stays empty.
+    first = provider.collect_source(snap_req, None)
+    assert first.cursor.head == sha1
+    assert first.cursor.target is None
+    assert first.cursor.pending == []
+    assert first.cursor.skipped == {"assets/data.custombin": "content_budget_or_binary"}
+    assert [e.source_relative_path for e in first.evidence] == ["main.py"]
+    assert first.coverage.state == "partial"
+
+    # Run 2 at same HEAD: hits fast-path with zero tree/blob requests.
+    api.calls.clear()
+    second = provider.collect_source(snap_req, first.cursor)
+    assert second.fast_path is True
+    assert second.evidence == []
+    assert not any("/git/trees/" in p or "/git/blobs/" in p for p, _ in api.calls)
+
+    # Run 3 at new HEAD changing only main.py: never re-fetches skipped binary blob.
+    api.head = sha2
+    api.main_blob = "blob-main-2"
+    api.calls.clear()
+    third = provider.collect_source(snap_req, second.cursor)
+    assert third.cursor.head == sha2
+    assert third.cursor.pending == []
+    assert third.cursor.skipped == {"assets/data.custombin": "content_budget_or_binary"}
+    assert [e.source_relative_path for e in third.evidence] == ["main.py"]
+    assert not any("blob-bin-1" in p for p, _ in api.calls)
+
+
+def test_github_snapshot_authorship_cache_uses_single_compare_on_incremental_update():
+    sha1 = "a" * 40
+    sha2 = "b" * 40
+    sha3 = "c" * 40
+    owner_id = 777
+    peer_id = 888
+
+    class IncrementalAuthorshipGitHub:
+        def __init__(self):
+            self.head = sha1
+            self.main_blob = "blob-main-1"
+            self.calls = []
+
+        def get_json(self, path, params=None):
+            params = params or {}
+            self.calls.append((path, dict(params)))
+            if path == "/repos/example/demo":
+                return ApiResponse({"private": False, "default_branch": "main", "full_name": "example/demo"})
+            if path == "/repos/example/demo/commits/main":
+                return ApiResponse({"sha": self.head})
+            if path == f"/repos/example/demo/git/trees/{self.head}":
+                return ApiResponse({
+                    "sha": self.head,
+                    "truncated": False,
+                    "tree": [
+                        {"path": "main.py", "mode": "100644", "type": "blob", "sha": self.main_blob, "size": 24},
+                        {"path": "other/util.py", "mode": "100644", "type": "blob", "sha": "blob-util-1", "size": 24},
+                    ],
+                })
+            if "/git/blobs/" in path:
+                body = f"blob = {path.rsplit('/', 1)[1]!r}\n".encode()
+                return ApiResponse({"sha": path.rsplit("/", 1)[1], "size": len(body), "encoding": "base64",
+                                    "content": base64.b64encode(body).decode()})
+            if path == "/repos/example/demo/commits":
+                return ApiResponse([{
+                    "sha": sha1,
+                    "author": {"id": owner_id},
+                    "commit": {"message": "initial owner commit", "author": {"email": "owner@example.invalid"}},
+                    "parents": [],
+                }])
+            if path == f"/repos/example/demo/compare/{sha1}...{sha2}":
+                return ApiResponse({
+                    "status": "ahead",
+                    "total_commits": 1,
+                    "commits": [{
+                        "sha": sha2,
+                        "author": {"id": owner_id},
+                        "commit": {"message": "owner follow-up", "author": {"email": "owner@example.invalid"}},
+                        "parents": [{"sha": sha1}],
+                    }],
+                })
+            if path == f"/repos/example/demo/compare/{sha2}...{sha3}":
+                return ApiResponse({
+                    "status": "ahead",
+                    "total_commits": 1,
+                    "commits": [{
+                        "sha": sha3,
+                        "author": {"id": peer_id},
+                        "commit": {"message": "peer edits main", "author": {"email": "peer@example.invalid"}},
+                        "parents": [{"sha": sha2}],
+                    }],
+                })
+            if path == f"/repos/example/demo/commits/{sha3}":
+                return ApiResponse({
+                    "sha": sha3,
+                    "author": {"id": peer_id},
+                    "commit": {"message": "peer edits main", "author": {"email": "peer@example.invalid"}},
+                    "parents": [{"sha": sha2}],
+                    "files": [{"filename": "main.py", "status": "modified"}],
+                })
+            raise AssertionError(f"Unexpected call: {path} {params}")
+
+    api = IncrementalAuthorshipGitHub()
+    snap_req = SourceRequest(
+        "demo",
+        SourceRoute(source_id="code", kind="github_public", collection_mode="snapshot",
+                    repository_env="TRACEFOLIO_DEMO_REPO", include_paths=["**/*.py"]),
+        "example/demo", Limits(), PrivacyPolicy(),
+        owner_github_id=owner_id,
+        owner_github_login="synthetic-owner",
+    )
+    provider = GitHubPublicProvider(api)
+
+    # Run 1: initial full authorship index caches solo_owner mode.
+    first = provider.collect_source(snap_req, None)
+    assert first.cursor.authorship_head == sha1
+    assert first.cursor.authorship_mode == "solo_owner"
+    assert all(e.attribution == "self" for e in first.evidence)
+
+    # Run 2: owner pushes 1 commit -> uses /compare only, zero /commits history pagination!
+    api.head = sha2
+    api.main_blob = "blob-main-2"
+    api.calls.clear()
+    second = provider.collect_source(snap_req, first.cursor)
+    assert second.cursor.authorship_head == sha2
+    assert second.cursor.authorship_mode == "solo_owner"
+    assert [e.source_relative_path for e in second.evidence] == ["main.py"]
+    assert second.evidence[0].attribution == "self"
+    assert any(f"/compare/{sha1}...{sha2}" in p for p, _ in api.calls)
+    assert not any(p == "/repos/example/demo/commits" for p, _ in api.calls)
+
+    # Run 3: peer pushes 1 commit editing main.py -> transitions main.py to shared incrementally.
+    api.head = sha3
+    api.main_blob = "blob-main-3"
+    api.calls.clear()
+    third = provider.collect_source(snap_req, second.cursor)
+    assert third.cursor.authorship_head == sha3
+    assert third.cursor.authorship_mode == "mixed"
+    assert third.evidence[0].attribution == "shared"
+    assert not any(p == "/repos/example/demo/commits" for p, _ in api.calls)
 
 

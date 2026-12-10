@@ -114,6 +114,28 @@ class SourceProvider(Protocol):
     def read_context(self, request: ContextRequest) -> ContextResult: ...
 
 
+PERMANENT_CONTENT_ERRORS = frozenset({
+    "content_budget_or_binary",
+    "binary_not_supported",
+    "non_utf8_content",
+    "invalid_utf8",
+    "pdf_no_extractable_text",
+    "pdf_encrypted",
+    "invalid_pdf",
+    "invalid_notebook",
+    "normalized_text_budget",
+    "content_budget",
+    "github_content_unavailable",
+    "symlink_not_followed",
+    "rename_source_out_of_scope",
+})
+
+
+def is_permanent_content_error(code: str) -> bool:
+    """Return True when an error is deterministic for the current blob/file content."""
+    return code in PERMANENT_CONTENT_ERRORS
+
+
 def coverage(request: SourceRequest, revision: str | None, complete: bool,
              limitations=()) -> Coverage:
     state = "complete" if complete else "partial"

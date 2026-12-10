@@ -127,3 +127,63 @@ def test_brief_portfolio_exposes_compact_skills_without_evidence_refs():
     assert entry['works'][0]['skills'] == ['Go', 'gRPC']
     assert entry['works'][1]['skills'] == ['Docker', 'gRPC']
     assert 'evidence_refs' not in json.dumps(brief)
+
+
+def test_status_exposes_cursors_and_permanent_skips_do_not_block_invalidation_clear(knowledge_workspace):
+    import os
+    import time
+
+    from test_proposals import proposal_for, write_proposal
+
+    from tracefolio.investigation import create_packet
+    from tracefolio.proposals import apply_proposal
+    from tracefolio.state import StateStore
+
+    cfg, source, path = knowledge_workspace
+    cfg.registry.projects[0].sources[0].include_paths = ['**']
+    old_ts = time.time() - 60
+    os.utime(source / 'one.py', (old_ts, old_ts))
+    bad = source / 'blob.custombin'
+    bad.write_bytes(b'\x00\x01\x02BINARY')
+    os.utime(bad, (old_ts, old_ts))
+
+    first_report = collect_projects(cfg, ['demo']).projects[0]
+    assert first_report['settled'] is True
+    assert first_report['skipped_count'] == 1
+    assert first_report['needs_analysis'] is True
+
+    store = StateStore.open(cfg)
+    pkt = store.read_packet(create_packet(store, 'demo').packet_id)
+    prop_path = path.parent / 'proposal.json'
+    write_proposal(prop_path, proposal_for(pkt))
+    apply_proposal(store, prop_path)
+
+    status = inspect_project(store, cfg.registry.projects[0])
+    assert status['analysis_action'] == 'reuse'
+    assert len(status['sources']) == 1
+    src_info = status['sources'][0]
+    assert src_info['source_id'] == 'code'
+    assert src_info['head'] is not None
+    assert src_info['pending_count'] == 0
+    assert src_info['skipped_count'] == 1
+    assert src_info['settled'] is True
+
+    # Unchanged re-collect reports fast_path_hit=True and needs_analysis=False
+    noop_report = collect_projects(cfg, ['demo']).projects[0]
+    assert noop_report['fast_path_hit'] is True
+    assert noop_report['changed'] is False
+    assert noop_report['needs_analysis'] is False
+
+    # Updating one.py invalidates work-a; applying updated proposal clears invalidated_work_ids
+    (source / 'one.py').write_text('checkpoint = 2\n', encoding='utf-8')
+    os.utime(source / 'one.py', (time.time() - 10, time.time() - 10))
+    upd_report = collect_projects(cfg, ['demo']).projects[0]
+    assert upd_report['changed'] is True
+    assert upd_report['needs_analysis'] is True
+    assert upd_report['invalidated_work_ids'] == ['work-a']
+
+    pkt2 = store.read_packet(create_packet(store, 'demo').packet_id)
+    write_proposal(prop_path, proposal_for(pkt2))
+    apply_proposal(store, prop_path)
+    assert store.read_state('demo').invalidated_work_ids == []
+    assert inspect_project(store, cfg.registry.projects[0])['analysis_action'] == 'reuse'

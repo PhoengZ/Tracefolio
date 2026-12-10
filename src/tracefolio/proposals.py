@@ -10,7 +10,7 @@ from .investigation import validate_packet
 from .privacy import sanitize_text
 from .private_config import validate_proposal_path
 from .sources.base import digest
-from .state import PublicationResult, StateStore, work_evidence_refs
+from .state import PublicationResult, StateStore, source_is_settled, work_evidence_refs
 
 
 def _safe_strings(value, policy):
@@ -222,10 +222,10 @@ def _apply_proposal_locked(store: StateStore, project, proposal: AnalysisProposa
         pending_related = any(
             (ev.source_id, ev.source_relative_path) in affected
             for ev in (store.read_evidence(r) for r in ledger.pending_analysis))
-        complete_sources = all(
-            ledger.sources[source_id].coverage.state == "complete"
+        settled_sources = all(
+            source_is_settled(ledger.sources[source_id])
             for source_id, _ in affected if source_id in ledger.sources)
-        if not pending_related and complete_sources:
+        if not pending_related and settled_sources:
             ledger.invalidated_work_ids.remove(work_id)
             ledger.review_evidence_by_work.pop(work_id, None)
 

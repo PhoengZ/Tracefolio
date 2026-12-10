@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tracefolio"
-version = "0.2.4"
+version = "0.2.5"
 description = "Cross-platform AI agent plugin and MCP server for evidence-backed work portfolios and resumes"
 readme = "README.md"
 license = {text = "MIT"}

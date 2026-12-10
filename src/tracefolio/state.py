@@ -13,7 +13,13 @@ from .contracts.knowledge import ProjectRecord, WorkRecord
 from .contracts.packets import InvestigationPacket
 from .errors import TracefolioError
 from .privacy import secure_private_root
-from .sources.base import SourceRequest, digest, evidence_digest_body, evidence_storage_dict
+from .sources.base import (
+    PERMANENT_CONTENT_ERRORS,
+    SourceRequest,
+    digest,
+    evidence_digest_body,
+    evidence_storage_dict,
+)
 
 ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _LEGACY_EVIDENCE_OMITTABLE_DEFAULTS = {
@@ -33,6 +39,29 @@ class SourceState(StrictModel):
     coverage: Coverage
     fingerprint: str
     errors: list[str] = Field(default_factory=list)
+
+
+def source_is_settled(state: SourceState) -> bool:
+    """Return True when a source has no remaining retry/pending collection work.
+
+    A source whose only limitations are deterministic permanent content skips
+    (e.g. unreadable binary, encrypted PDF, malformed notebook recorded in
+    ``cursor.skipped``) still reports ``coverage.state == 'partial'`` honestly,
+    but does not block incremental progress or work invalidation clearing.
+    """
+    if state.errors:
+        return False
+    if state.coverage.state == "complete":
+        return True
+    cursor = state.cursor
+    if cursor.pending or cursor.verification_pending or cursor.target is not None:
+        return False
+    lims = [
+        lim
+        for src in state.coverage.sources
+        for lim in src.limitations
+    ]
+    return bool(lims) and all(lim in PERMANENT_CONTENT_ERRORS for lim in lims)
 
 
 class AnalysisLedger(StrictModel):

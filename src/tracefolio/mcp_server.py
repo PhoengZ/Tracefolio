@@ -294,7 +294,7 @@ def create_server(
 
     @server.tool()
     def portfolio_status(project_ids: list[str] | None = None) -> dict[str, Any]:
-        """Inspect read-only collection coverage, pending evidence, invalidated works, and scheduling status."""
+        """Inspect read-only project state, per-source cursors (head, mode, inventory, skipped), pending evidence, invalidated works, and scheduling status."""
         try:
             ws = _ws(read_only=True)
             config = ws.resolve_config(project_ids=project_ids, require_local_dirs=False)
@@ -310,7 +310,11 @@ def create_server(
         project_ids: list[str] | None = None,
         mode: Literal["commits", "snapshot"] | None = None,
     ) -> dict[str, Any]:
-        """Collect bounded evidence incrementally from configured GitHub and local directory sources."""
+        """Collect bounded evidence incrementally from each source's saved cursor (head/inventory/authorship cache).
+
+        Leave mode=None during normal sync to preserve existing cursors; passing a different mode forces a full rescan.
+        Check fast_path_hit and needs_analysis per project to skip unchanged projects without re-analyzing them.
+        """
         try:
             ws = _ws()
             config = ws.resolve_config(project_ids=project_ids, require_local_dirs=True)

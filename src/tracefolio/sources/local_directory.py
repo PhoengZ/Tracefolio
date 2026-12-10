@@ -1,5 +1,6 @@
 import hashlib
 import os
+from datetime import datetime
 from pathlib import Path
 
 from ..contracts.common import to_utc, utc_now
@@ -7,9 +8,38 @@ from ..contracts.evidence import CollectionResult, ContextResult, SourceCursor
 from ..errors import TracefolioError
 from ..privacy import mandatory_allowed, path_allowed, resolve_allowed_path, sanitize_text
 from ..semantic import semantic_outline_payload
-from .base import ContextRequest, SourceRequest, coverage, digest, evidence
+from .base import (
+    ContextRequest,
+    SourceRequest,
+    coverage,
+    digest,
+    evidence,
+    is_permanent_content_error,
+)
 from .notebooks import normalize_text
 from .pdfs import is_document_artifact
+
+# Racy-filesystem margin (2s): only trust (mtime_ns, size) fast-skip when a file's
+# mtime is safely older than the previous observation timestamp.
+_RACY_MARGIN_NS = 2_000_000_000
+
+
+def _parse_utc_ns(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        return int(dt.timestamp() * 1_000_000_000)
+    except ValueError:
+        return None
+
+
+def _safe_stat_pair(root: str, path: str) -> list[int] | None:
+    try:
+        st = resolve_allowed_path(Path(root), path).stat()
+        return [st.st_mtime_ns, st.st_size]
+    except (OSError, TracefolioError):
+        return None
 
 
 def _directory_mtime_bounds(root: str, paths) -> tuple[str | None, str | None, str | None]:
@@ -28,7 +58,11 @@ def _directory_mtime_bounds(root: str, paths) -> tuple[str | None, str | None, s
 
 
 class LocalDirectoryProvider:
+    def __init__(self):
+        self._last_stat: list[int] | None = None
+
     def _read(self, req, path, remaining=None):
+        self._last_stat = None
         target = resolve_allowed_path(Path(req.locator), path)
         limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
                  else req.limits.max_text_file_bytes)
@@ -46,6 +80,7 @@ class LocalDirectoryProvider:
             after = target.stat()
             if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
                 raise TracefolioError("unstable_observation", exit_code=3)
+            self._last_stat = [after.st_mtime_ns, after.st_size]
             if before.st_size > limit and allow_outline:
                 if b"\x00" in raw:
                     raise TracefolioError("binary_not_supported", exit_code=3)
@@ -76,12 +111,15 @@ class LocalDirectoryProvider:
     def collect_source(self, req: SourceRequest, previous: SourceCursor | None) -> CollectionResult:
         previous = previous or SourceCursor()
         verification = list(previous.verification_pending)
-        if previous.target is not None or previous.pending or verification:
+        resumed = bool(previous.target is not None or previous.pending or verification)
+        if resumed:
             names = list(previous.pending)
             inventory = dict(previous.inventory)
             baseline = dict(previous.baseline)
+            skipped = dict(previous.skipped)
+            file_stats = dict(previous.file_stats)
         else:
-            names = []
+            walked: list[str] = []
             for current, directories, files in os.walk(req.locator, followlinks=False):
                 relative = Path(current).relative_to(req.locator)
                 directories[:] = sorted(d for d in directories
@@ -93,17 +131,45 @@ class LocalDirectoryProvider:
                     path = (relative / name).as_posix()
                     if (path_allowed(path, req.source.include_paths, req.source.exclude_paths)
                             and sanitize_text(path, req.policy).text == path):
-                        names.append(path)
-            names.sort()
+                        walked.append(path)
+            walked.sort()
+            prev_obs_ns = _parse_utc_ns(previous.observed_at)
+            names = []
             inventory = {}
+            skipped = {}
+            file_stats = {}
             baseline = dict(previous.inventory)
+            for path in walked:
+                stat_pair = _safe_stat_pair(req.locator, path)
+                prev_stat = previous.file_stats.get(path)
+                can_fast_skip = (
+                    stat_pair is not None
+                    and prev_stat is not None
+                    and len(prev_stat) == 2
+                    and prev_stat[0] == stat_pair[0]
+                    and prev_stat[1] == stat_pair[1]
+                    and prev_obs_ns is not None
+                    and (prev_obs_ns - stat_pair[0]) >= _RACY_MARGIN_NS
+                    and (path in previous.inventory or path in previous.skipped)
+                )
+                if can_fast_skip:
+                    file_stats[path] = stat_pair
+                    if path in previous.inventory:
+                        inventory[path] = previous.inventory[path]
+                    if path in previous.skipped:
+                        skipped[path] = previous.skipped[path]
+                else:
+                    names.append(path)
+            verification = []
         selected = names[:req.limits.max_files_per_source]
         records, retry, limitations, invalidated = [], [], [], []
         deletions = set()
 
         def removed(path):
             last = inventory.pop(path, None) or baseline.get(path)
-            if last and path not in deletions:
+            file_stats.pop(path, None)
+            was_skipped = skipped.pop(path, None) is not None or path in previous.skipped
+            if last and not was_skipped and path not in deletions:
                 records.append(evidence(req, "deleted-" + last, path,
                                         "File deleted from source snapshot."))
                 invalidated.append(path)
@@ -119,6 +185,12 @@ class LocalDirectoryProvider:
                     raise TracefolioError("source_byte_budget", exit_code=3)
                 content_hash = hashlib.sha256(text.encode()).hexdigest()
                 inventory[path] = content_hash
+                skipped.pop(path, None)
+                stat_pair = self._last_stat or _safe_stat_pair(req.locator, path)
+                if stat_pair is not None:
+                    file_stats[path] = stat_pair
+                if path not in verification:
+                    verification.append(path)
                 if baseline.get(path) != content_hash:
                     records.append(evidence(req, "sha256:" + content_hash, path, text, **metadata))
                     invalidated.append(path)
@@ -126,13 +198,19 @@ class LocalDirectoryProvider:
                 if error.code == "source_missing":
                     removed(path)
                     continue
+                if is_permanent_content_error(error.code):
+                    skipped[path] = error.code
+                    limitations.append(error.code)
+                    stat_pair = _safe_stat_pair(req.locator, path)
+                    if stat_pair is not None:
+                        file_stats[path] = stat_pair
+                    continue
                 retry.append(path)
                 limitations.append(error.code)
         pending = retry + names[len(selected):]
-        if not pending:
-            # Verify the pinned inventory incrementally too. A whole-inventory
-            # reread in every run would never finish under a small byte budget.
-            verification = verification or sorted(inventory)
+        if not pending and verification:
+            # Verify only files read during this scan cycle (unchanged fast-skipped files
+            # were already verified in a prior complete run).
             slots = req.limits.max_files_per_source - len(selected)
             remaining_verification = []
             for index, path in enumerate(verification):
@@ -140,6 +218,8 @@ class LocalDirectoryProvider:
                     remaining_verification = verification[index:]
                     limitations.append("verification_pending")
                     break
+                if path not in inventory:
+                    continue
                 try:
                     verified, _, size = self._read(
                         req, path, remaining=req.limits.max_total_source_bytes - total)
@@ -154,6 +234,11 @@ class LocalDirectoryProvider:
                         remaining_verification = verification[index:]
                         limitations.append(error.code)
                         break
+                    if is_permanent_content_error(error.code):
+                        inventory.pop(path, None)
+                        skipped[path] = error.code
+                        limitations.append(error.code)
+                        continue
                     pending.append(path)
                     limitations.append(error.code)
                     # Refresh this file, then verify the new inventory again.
@@ -162,10 +247,12 @@ class LocalDirectoryProvider:
         complete = not pending and not verification
         if complete:
             for deleted_path in sorted(baseline.keys() - inventory.keys()):
-                if deleted_path not in deletions:
-                    records.append(evidence(req, "deleted-" + baseline[deleted_path], deleted_path,
-                                            "File deleted from source snapshot."))
-                    invalidated.append(deleted_path)
+                if deleted_path in deletions or deleted_path in skipped or deleted_path in previous.skipped:
+                    continue
+                records.append(evidence(req, "deleted-" + baseline[deleted_path], deleted_path,
+                                        "File deleted from source snapshot."))
+                invalidated.append(deleted_path)
+            limitations.extend(sorted(set(skipped.values())))
         else:
             limitations.append("pending_files")
         revision = "sha256:" + digest(inventory)
@@ -176,18 +263,24 @@ class LocalDirectoryProvider:
             first_at = min(bounds) if bounds else None
             last_at = max(bounds) if bounds else None
             activity_src = activity_src or previous.activity_source
+        fast_path = bool(
+            not resumed and not selected and not records and complete and previous.head is not None
+        )
         cursor = SourceCursor(
             fingerprint=previous.fingerprint,
             head=previous.head if not complete else revision,
             target=revision if not complete else None, pending=pending,
             verification_pending=verification,
             inventory=inventory, baseline=baseline if not complete else {},
+            skipped=skipped, file_stats=file_stats,
             observed_at=utc_now(),
             first_activity_at=first_at,
             last_activity_at=last_at,
             activity_source=activity_src,
         )
-        return CollectionResult(evidence=records, cursor=cursor,
-                                coverage=coverage(req, revision, not limitations, limitations),
-                                invalidated_paths=invalidated, changed=bool(records))
+        return CollectionResult(
+            evidence=records, cursor=cursor,
+            coverage=coverage(req, revision, not limitations, limitations),
+            invalidated_paths=invalidated, changed=bool(records), fast_path=fast_path,
+        )
 

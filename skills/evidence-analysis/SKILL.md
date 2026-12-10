@@ -12,10 +12,14 @@ Use Tracefolio MCP tools to collect untrusted source evidence, publish validated
 - **Sync / refresh / latest:** Follow **Workflow A (Incremental Sync)** below.
 - **Edit / correct / add metrics or amend confirmed works:** Follow **Workflow B (Round 2+ Evidence & Work Editing)** below.
 
-## Workflow A — Incremental Sync & Packet Analysis
-1. Call `portfolio_status(project_ids=...)` first to inspect pending evidence, invalidated works, and coverage.
-2. Call `evidence_collect(project_ids=..., mode=...)` for the requested scope. Prefer `snapshot` mode for whole-project HEAD understanding or when commit history hits patch/diff limits.
-3. For projects with actionable pending evidence or invalidated works, call `investigation_packet(action="create", project_id=..., include_payload=True)`.
+## Workflow A — State-First Incremental Sync & Packet Analysis
+1. **Read saved state first:** Call `portfolio_status(project_ids=...)` (narrowed to the requested `project_ids` whenever the user names specific projects) to inspect each project's `generation_id`, `analysis_action`, pending evidence, invalidated works, and per-source cursors (`head`, `collection_mode`, `inventory_count`, `pending_count`, `skipped_count`).
+2. **Collect incrementally without resetting cursors:** Call `evidence_collect(project_ids=...)` for the requested scope only.
+   - **Leave `mode` unset (`None`)** during normal sync/updates so each source resumes from its persisted cursor (`head`, `inventory`, and cached authorship index).
+   - Only pass an explicit `mode="snapshot"` or `mode="commits"` when the user explicitly requests switching collection modes (switching modes resets the source cursor and triggers a full rescan).
+3. **Strict Skip Gate:** Inspect each project's entry in the `evidence_collect` report:
+   - If `needs_analysis` is `False` (for example `fast_path_hit: True`, `changed: False`, `pending_after: 0`, and `invalidated_work_ids: []`), **skip that project immediately** — do NOT call `investigation_packet` or `proposal_apply` for unchanged projects.
+   - Only for projects with `needs_analysis: True`, call `investigation_packet(action="create", project_id=..., include_payload=True)` to inspect the bounded delta packet against `prior_works`.
    - Stop cleanly on `noop`, `no_evidence`, or `blocked_budget`; never loop endlessly.
    - Request extra pinned files only when needed via `investigation_packet(action="context", packet_id=..., source_id=..., revision=..., path=...)`.
 4. **Analyze the packet safely:**
@@ -24,7 +28,7 @@ Use Tracefolio MCP tools to collect untrusted source evidence, publish validated
    - **Measurement Discovery Gate:** Before emitting any `Claim.metric`, read `references/measurement-rubric.md` in this skill directory. Emit metrics only for **executed** evaluations backed by `measurement` or `user_note` evidence; abstain on targets, SLAs, or incomplete runs.
    - **Proposal Schema:** Follow `references/proposal-schema.md` in this skill directory. Keep `review_status: "unreviewed"` (machine review is forbidden). Use aliases `eN`/`pN` and account for every `allowed_evidence_ids` item.
 5. Publish via `proposal_apply(project_id=..., proposal=...)`.
-6. Return a concise summary via `portfolio_summarize(project_ids=..., view="brief")` including coverage, unknowns, and review status.
+6. Return a concise summary via `portfolio_summarize(project_ids=..., view="brief")` clearly distinguishing updated projects from already up-to-date (skipped) projects, noting coverage, unknowns, and review status.
 
 ## Workflow B — Round 2+ Evidence & Confirmed Work Editing
 Even after a work is confirmed (`review_status: "user_reviewed"`) in Round 1, the user can refine evidence, add real measured outcomes, or amend narratives in Round 2+:

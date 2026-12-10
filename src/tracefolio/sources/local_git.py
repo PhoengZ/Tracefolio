@@ -3,13 +3,22 @@ import os
 import subprocess
 from pathlib import Path
 
-from ..authorship import classify_commit_attribution, index_local_git_paths
+from ..authorship import (
+    classify_commit_attribution,
+    update_local_git_paths_incremental,
+)
 from ..contracts.common import to_utc
 from ..contracts.evidence import CollectionResult, ContextResult, SourceCursor
 from ..errors import TracefolioError
 from ..privacy import path_allowed, safe_relative
 from ..semantic import semantic_outline_payload
-from .base import ContextRequest, SourceRequest, coverage, evidence
+from .base import (
+    ContextRequest,
+    SourceRequest,
+    coverage,
+    evidence,
+    is_permanent_content_error,
+)
 from .notebooks import filter_changed_cells, normalize_text
 from .pdfs import is_document_artifact
 
@@ -147,7 +156,12 @@ class LocalGitProvider:
                         "last_activity_at": last_at,
                         "activity_source": src,
                     })
-            return CollectionResult(cursor=cursor, coverage=coverage(req, current, True))
+            skipped_lims = sorted(set(cursor.skipped.values()))
+            return CollectionResult(
+                cursor=cursor,
+                coverage=coverage(req, current, not skipped_lims, skipped_lims),
+                fast_path=True,
+            )
         target = previous.target if (previous.target and previous.pending) else current
         raw_tree = git(req, "ls-tree", "-r", "-z", target).decode("utf-8", "replace").split("\0")
         tree_blobs: dict[str, str] = {}
@@ -172,16 +186,36 @@ class LocalGitProvider:
         if previous.target == target and previous.pending:
             names = [p for p in previous.pending if p in tree_blobs]
             inventory = dict(previous.inventory)
+            skipped = {p: r for p, r in previous.skipped.items() if p in tree_blobs}
         else:
             names = [p for p, sha in sorted(tree_blobs.items()) if baseline.get(p) != sha]
             inventory = {p: sha for p, sha in tree_blobs.items() if baseline.get(p) == sha}
+            skipped = {
+                p: r
+                for p, r in previous.skipped.items()
+                if p in tree_blobs and baseline.get(p) == tree_blobs[p]
+            }
 
         selected = names[:req.limits.max_files_per_source]
-        path_index = (
-            index_local_git_paths(req, target, git, tree_paths=sorted(tree_blobs))
-            if selected and req.owner_emails
-            else None
-        )
+        if selected and req.owner_emails:
+            path_attributions, authorship_mode = update_local_git_paths_incremental(
+                req,
+                previous.authorship_head,
+                target,
+                git,
+                tree_paths=sorted(tree_blobs),
+                selected_paths=selected,
+                previous_mode=previous.authorship_mode,
+                previous_attributions=previous.path_attributions,
+            )
+            authorship_head = target
+        else:
+            path_attributions = {
+                p: v for p, v in previous.path_attributions.items() if p in tree_blobs
+            }
+            authorship_mode = previous.authorship_mode
+            authorship_head = previous.authorship_head
+
         records, retry, invalidated = [], [], []
         total = 0
         for path in selected:
@@ -189,14 +223,19 @@ class LocalGitProvider:
                 text, metadata, size, comp = self._snapshot_blob(
                     req, target, path, req.limits.max_total_source_bytes - total)
                 total += size
-                attr = path_index.attribution_for_path(path) if path_index else "unverified"
+                attr = path_attributions.get(path, "unverified")
                 records.append(evidence(req, target, path, text, origin="snapshot",
                                         attribution=attr, completeness=comp, **metadata))
                 inventory[path] = tree_blobs[path]
+                skipped.pop(path, None)
                 invalidated.append(path)
             except TracefolioError as error:
-                retry.append(path)
                 limitations.append(error.code)
+                if is_permanent_content_error(error.code):
+                    inventory[path] = tree_blobs[path]
+                    skipped[path] = error.code
+                    continue
+                retry.append(path)
                 if error.code == "source_byte_budget":
                     retry.extend(selected[selected.index(path) + 1:])
                     break
@@ -204,6 +243,8 @@ class LocalGitProvider:
         pending = retry + names[len(selected):]
         if not pending:
             for deleted_path in sorted(baseline.keys() - tree_blobs.keys()):
+                if deleted_path in previous.skipped:
+                    continue
                 records.append(evidence(req, "deleted-" + baseline[deleted_path], deleted_path,
                                         "File deleted from source snapshot.", origin="snapshot"))
                 invalidated.append(deleted_path)
@@ -211,6 +252,7 @@ class LocalGitProvider:
             limitations.append("pending_files")
         if target != current:
             limitations.append("head_changed")
+        limitations.extend(sorted(set(skipped.values())))
         complete = not pending and not limitations
         first_at, last_at, activity_src = self._activity_bounds(req, target, previous)
         cursor = SourceCursor(
@@ -220,6 +262,10 @@ class LocalGitProvider:
             pending=pending,
             inventory=inventory,
             baseline=baseline if pending else {},
+            skipped=skipped,
+            authorship_head=authorship_head,
+            authorship_mode=authorship_mode,
+            path_attributions=path_attributions,
             first_activity_at=first_at,
             last_activity_at=last_at,
             activity_source=activity_src,
@@ -254,7 +300,11 @@ class LocalGitProvider:
                             "last_activity_at": last_at,
                             "activity_source": src,
                         })
-                return CollectionResult(cursor=cursor, coverage=coverage(req, target, True))
+                return CollectionResult(
+                    cursor=cursor,
+                    coverage=coverage(req, target, True),
+                    fast_path=True,
+                )
             if base and git(req, "merge-base", "--is-ancestor", base, target,
                             optional=True) is None:
                 base = None

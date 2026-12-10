@@ -2,12 +2,14 @@
 
 from .collection import valid_project_fingerprints
 from .errors import TracefolioError
+from .state import source_is_settled
 
 
 def inspect_project(store, route) -> dict:
     result = {'project_id': route.project_id, 'generation_id': None, 'coverage_state': None,
                   'pending_evidence_count': 0, 'invalidated_work_ids': [],
                   'reconciliation_source_ids': [], 'missing_work_ids': [], 'limitations': [],
+                  'sources': [],
                   'analysis_action': 'disabled' if not route.enabled else 'missing', 'reasons': []}
     if not route.enabled:
         return result
@@ -18,17 +20,36 @@ def inspect_project(store, route) -> dict:
         works = generation.works if generation else []
         configured = {w.work_id for s in route.sources for w in s.work_units}
         missing = sorted(configured - {w.work_id for w in works})
-        incomplete = any(s.coverage.state != 'complete' or s.errors
-                         for s in ledger.sources.values())
+        incomplete = any(not source_is_settled(s) for s in ledger.sources.values())
         limitations = sorted({v for s in ledger.sources.values()
                               for v in [*s.errors, *(v for c in s.coverage.sources
                                                      for v in c.limitations)]})
+        sources_summary = []
+        for src_route in route.sources:
+            s_state = ledger.sources.get(src_route.source_id)
+            cursor = s_state.cursor if s_state else None
+            sources_summary.append({
+                'source_id': src_route.source_id,
+                'kind': src_route.kind,
+                'collection_mode': (
+                    cursor.collection_mode if cursor and cursor.collection_mode
+                    else src_route.collection_mode
+                ),
+                'head': cursor.head if cursor else None,
+                'inventory_count': len(cursor.inventory) if cursor else 0,
+                'pending_count': len(cursor.pending) if cursor else 0,
+                'skipped_count': len(cursor.skipped) if cursor else 0,
+                'authorship_cached': bool(cursor and cursor.authorship_head),
+                'settled': source_is_settled(s_state) if s_state else False,
+                'last_observed_at': cursor.observed_at if cursor else None,
+            })
         result.update(generation_id=generation.generation_id if generation else None,
                       coverage_state=coverage.state,
                       pending_evidence_count=len(ledger.pending_analysis),
                       invalidated_work_ids=ledger.invalidated_work_ids,
                       reconciliation_source_ids=ledger.reconciliation_sources,
-                      missing_work_ids=missing, limitations=limitations)
+                      missing_work_ids=missing, limitations=limitations,
+                      sources=sources_summary)
         decisions = []
         if ledger.route_fingerprint and ledger.route_fingerprint not in (
                 valid_project_fingerprints(store.config, route)):
@@ -41,8 +62,7 @@ def inspect_project(store, route) -> dict:
                 if work.work_id in ledger.invalidated_work_ids:
                     affected.update(work.provenance.source_ids)
             blocked = any(s not in ledger.sources or
-                          ledger.sources[s].coverage.state != 'complete' or
-                          ledger.sources[s].errors for s in affected)
+                          not source_is_settled(ledger.sources[s]) for s in affected)
             decisions.append(('blocked', 'source_incomplete') if blocked else
                              ('analyze', 'review_required'))
         elif incomplete:

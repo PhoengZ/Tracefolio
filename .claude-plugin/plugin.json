@@ -1,6 +1,6 @@
 {
   "name": "tracefolio",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Evidence-backed work portfolio and 1-page ATS resume plugin with GitHub OAuth Device Flow, local directory linking, and Round 2+ editable evidence.",
   "license": "MIT",
   "homepage": "https://github.com/PhoengZ/Tracefolio",

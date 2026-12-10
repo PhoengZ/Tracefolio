@@ -69,10 +69,14 @@ def mandatory_allowed(path: str) -> bool:
                     "uv.lock", "pipfile.lock", "cargo.lock", "go.sum", "composer.lock",
                     "gemfile.lock"}
     denied_suffixes = (".env", ".pem", ".key", ".p12", ".pfx", ".bak", ".bak1",
-                       ".min.js", ".min.css", ".map", ".pyc", ".whl",
-                       ".otf", ".ttf", ".woff", ".woff2", ".eot", ".ico",
-                       ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
-                       ".zip", ".tar", ".gz", ".exe", ".dll", ".so", ".dylib")
+                       ".min.js", ".min.css", ".map", ".pyc", ".pyo", ".whl",
+                       ".otf", ".ttf", ".woff", ".woff2", ".eot", ".ico", ".icns",
+                       ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".psd",
+                       ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".ogg", ".flac",
+                       ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+                       ".exe", ".dll", ".so", ".dylib", ".class", ".jar", ".wasm",
+                       ".sqlite", ".sqlite3", ".db", ".parquet", ".pkl", ".pickle",
+                       ".pt", ".pth", ".onnx", ".bin")
     allowed_hidden = {".gitignore", ".dockerignore"}
     for part in parts:
         low = part.lower()

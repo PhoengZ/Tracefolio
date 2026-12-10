@@ -411,3 +411,114 @@ def test_local_directory_captures_mtime_and_portfolio_summarizes_activity_window
         "sources": ["filesystem_mtime"],
     }
 
+
+def test_local_git_snapshot_permanent_skip_and_incremental_authorship_cache(tmp_path):
+    import os
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.name", "Synthetic Owner")
+    git(root, "config", "user.email", "owner@example.invalid")
+    (root / "main.py").write_text("v = 1\n", encoding="utf-8")
+    (root / "blob.custombin").write_bytes(b"\x00\x01\x02BINARY")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "initial")
+    head1 = git(root, "rev-parse", "HEAD")
+
+    snap_req = SourceRequest(
+        project_id="demo",
+        source=SourceRoute(
+            source_id="code", kind="local_git", collection_mode="snapshot",
+            root_env="TRACEFOLIO_TEST_ROOT", include_paths=["**"],
+        ),
+        locator=str(root), limits=Limits(), policy=PrivacyPolicy((str(root),)),
+        owner_emails=frozenset({"owner@example.invalid"}),
+    )
+    provider = LocalGitProvider()
+
+    first = provider.collect_source(snap_req, None)
+    assert first.cursor.head == head1
+    assert first.cursor.pending == []
+    assert first.cursor.skipped == {"blob.custombin": "content_budget_or_binary"}
+    assert first.cursor.authorship_head == head1
+    assert first.cursor.authorship_mode == "solo_owner"
+    assert [e.source_relative_path for e in first.evidence] == ["main.py"]
+    assert first.evidence[0].attribution == "self"
+
+    # Unchanged run hits fast-path immediately.
+    second = provider.collect_source(snap_req, first.cursor)
+    assert second.fast_path is True
+    assert second.evidence == []
+
+    # Peer edits main.py: incremental log upgrades main.py to shared; binary remains skipped.
+    (root / "main.py").write_text("v = 2\n", encoding="utf-8")
+    git(root, "add", "main.py")
+    env = {**os.environ, "GIT_AUTHOR_EMAIL": "peer@example.invalid", "GIT_COMMITTER_EMAIL": "peer@example.invalid"}
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "peer edit"], env=env, capture_output=True, check=True)
+    head2 = git(root, "rev-parse", "HEAD")
+
+    third = provider.collect_source(snap_req, second.cursor)
+    assert third.cursor.head == head2
+    assert third.cursor.pending == []
+    assert third.cursor.skipped == {"blob.custombin": "content_budget_or_binary"}
+    assert third.cursor.authorship_mode == "mixed"
+    assert [e.source_relative_path for e in third.evidence] == ["main.py"]
+    assert third.evidence[0].attribution == "shared"
+
+
+def test_local_directory_mtime_fast_path_skips_unchanged_and_permanent_skips(tmp_path, monkeypatch):
+    import os
+    import time
+
+    src = tmp_path / "dir"
+    src.mkdir()
+    a = src / "a.py"
+    b = src / "b.py"
+    bad = src / "data.custombin"
+    a.write_text("a = 1\n", encoding="utf-8")
+    b.write_text("b = 1\n", encoding="utf-8")
+    bad.write_bytes(b"\x00\x01\x02BINARY")
+    old_ts = time.time() - 60
+    for p in (a, b, bad):
+        os.utime(p, (old_ts, old_ts))
+
+    req = SourceRequest(
+        project_id="demo",
+        source=SourceRoute(
+            source_id="files", kind="local_directory", collection_mode="snapshot",
+            root_env="TRACEFOLIO_TEST_ROOT", include_paths=["**"],
+        ),
+        locator=str(src), limits=Limits(), policy=PrivacyPolicy((str(src),)),
+    )
+    provider = LocalDirectoryProvider()
+
+    first = provider.collect_source(req, None)
+    assert first.cursor.pending == []
+    assert first.cursor.target is None
+    assert first.cursor.skipped == {"data.custombin": "content_budget_or_binary"}
+    assert {e.source_relative_path for e in first.evidence} == {"a.py", "b.py"}
+
+    # Second run with unchanged mtimes (>2s older than observed_at) makes ZERO _read calls.
+    read_paths = []
+    original_read = provider._read
+
+    def tracked_read(r, path, remaining=None):
+        read_paths.append(path)
+        return original_read(r, path, remaining=remaining)
+
+    monkeypatch.setattr(provider, "_read", tracked_read)
+    second = provider.collect_source(req, first.cursor)
+    assert second.fast_path is True
+    assert second.evidence == []
+    assert read_paths == []
+
+    # Modifying only a.py reads ONLY a.py (not b.py or skipped data.custombin).
+    a.write_text("a = 2\n", encoding="utf-8")
+    new_ts = time.time() - 10
+    os.utime(a, (new_ts, new_ts))
+    read_paths.clear()
+    third = provider.collect_source(req, second.cursor)
+    assert [e.source_relative_path for e in third.evidence] == ["a.py"]
+    assert set(read_paths) == {"a.py"}
+

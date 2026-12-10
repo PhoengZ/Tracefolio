@@ -183,6 +183,7 @@ class SourceAuthorshipIndex:
     source_id: str
     kind: str
     pinned_revision: str | None
+    authorship_mode: str | None = None
     path_attributions: dict[str, str] = field(default_factory=dict)
     path_audit_labels: dict[str, str] = field(default_factory=dict)
     path_self_weights: dict[str, float] = field(default_factory=dict)
@@ -398,6 +399,14 @@ def index_local_git_paths(
 
     index.unmatched_local_author_count = len(unmatched_emails)
     has_identity = bool(owner_emails)
+    any_human_co = any(m.has_human_coauthor for m in index.commit_meta.values() if not m.is_merge)
+    if has_identity:
+        if index.self_commits > 0 and index.other_or_unmatched_commits == 0 and not any_human_co:
+            index.authorship_mode = "solo_owner"
+        elif index.self_commits == 0 and index.other_or_unmatched_commits > 0:
+            index.authorship_mode = "other_only"
+        elif index.self_commits > 0 or index.other_or_unmatched_commits > 0:
+            index.authorship_mode = "mixed"
     all_paths = sorted(set(tree_paths) | set(path_stats.keys()))
     for rel_path in all_paths:
         ps = path_stats.get(rel_path)
@@ -524,6 +533,8 @@ def index_github_public_paths(
     max_component_pages: int = 2,
     max_owner_detail_commits: int = 250,
     detailed_components: bool = True,
+    target_paths: list[str] | None = None,
+    prefix: str | None = None,
 ) -> SourceAuthorshipIndex:
     """Build a fast metadata-only per-path and per-component index for a public GitHub repo."""
     owner_emails = req.owner_emails if owner_emails_override is None else owner_emails_override
@@ -545,7 +556,8 @@ def index_github_public_paths(
             index.path_audit_labels[p] = "unverified"
         return index
 
-    prefix, _ = provider._repository(req)
+    if prefix is None:
+        prefix, _ = provider._repository(req)
     history_bounded = False
     try:
         for page in range(1, max_history_pages + 1):
@@ -603,6 +615,7 @@ def index_github_public_paths(
     )
 
     if solo_owner_repo:
+        index.authorship_mode = "mixed" if any_human_co else "solo_owner"
         attr_value = "shared" if any_human_co else "self"
         verdict = "shared_with_others" if any_human_co else "self_only"
         sample_subjects = []
@@ -639,6 +652,7 @@ def index_github_public_paths(
         return index
 
     if other_only_repo:
+        index.authorship_mode = "other_only"
         for comp, files in sorted(head_by_comp.items()):
             for f in files:
                 index.path_attributions[f] = "other"
@@ -659,12 +673,20 @@ def index_github_public_paths(
         return index
 
     # Mixed / multi-author or bounded-history repository: inspect per top-level component.
+    index.authorship_mode = "mixed"
     comp_owner_shas: dict[str, set[str]] = defaultdict(set)
     comp_verdicts: dict[str, str] = {}
     comp_stats_map: dict[str, dict] = {}
     api_interrupted = False
 
+    needed_comps = (
+        {component_key(p) for p in target_paths}
+        if (not detailed_components and target_paths)
+        else None
+    )
     for comp, files in sorted(head_by_comp.items()):
+        if needed_comps is not None and comp not in needed_comps:
+            continue
         self_shas: set[str] = set()
         other_shas: set[str] = set()
         merge_shas: set[str] = set()
@@ -824,6 +846,301 @@ def index_github_public_paths(
 
     index.limitations = sorted(set(index.limitations))
     return index
+
+
+def _merge_path_attribution(
+    prev: str | None,
+    *,
+    touched_self: bool,
+    touched_shared: bool,
+    touched_other: bool,
+) -> str:
+    """Combine a cached prior attribution with new commit touches for a single path."""
+    if touched_shared:
+        return "shared"
+    if touched_self and touched_other:
+        return "shared"
+    if touched_self:
+        if prev in {"other", "shared"}:
+            return "shared"
+        return "self"
+    if touched_other:
+        if prev in {"self", "shared"}:
+            return "shared"
+        return "other"
+    return prev or "unverified"
+
+
+def update_local_git_paths_incremental(
+    req,
+    base_sha: str | None,
+    target_sha: str,
+    git_fn,
+    *,
+    tree_paths: list[str],
+    selected_paths: list[str],
+    previous_mode: str | None,
+    previous_attributions: dict[str, str],
+) -> tuple[dict[str, str], str | None]:
+    """Incrementally update cached per-path attributions for a local Git snapshot."""
+    tree_set = set(tree_paths)
+    cached = {p: v for p, v in previous_attributions.items() if p in tree_set}
+    if not req.owner_emails:
+        return {}, None
+    if base_sha == target_sha and (
+        previous_mode in {"solo_owner", "other_only"}
+        or all(p in cached for p in selected_paths)
+    ):
+        if previous_mode == "solo_owner":
+            for p in selected_paths:
+                cached.setdefault(p, "self")
+        elif previous_mode == "other_only":
+            for p in selected_paths:
+                cached.setdefault(p, "other")
+        return cached, previous_mode
+
+    if (
+        base_sha
+        and previous_mode in {"solo_owner", "other_only", "mixed"}
+        and git_fn(req, "merge-base", "--is-ancestor", base_sha, target_sha, optional=True)
+        is not None
+    ):
+        raw_log = git_fn(
+            req,
+            "log",
+            "--numstat",
+            "--no-renames",
+            "--format=%x1e%H%x1f%ae%x1f%P%x1f%B%x1d",
+            f"{base_sha}..{target_sha}",
+            optional=True,
+        )
+        if raw_log is not None:
+            touched: dict[str, list[bool]] = {}
+            new_self = 0
+            new_other = 0
+            new_human_co = False
+            decoded = raw_log.decode("utf-8", "replace")
+            for chunk in decoded.split("\x1e"):
+                if not chunk.strip() or "\x1d" not in chunk:
+                    continue
+                header, stats_block = chunk.split("\x1d", 1)
+                fields = header.split("\x1f", 3)
+                if len(fields) < 4:
+                    continue
+                _, email, parents_line, message = fields
+                parents = parents_line.split()
+                if len(parents) > 1:
+                    continue
+                attr, has_human, _ = classify_commit_attribution(
+                    email.strip().casefold(),
+                    parent_count=len(parents),
+                    message=message,
+                    owner_emails=req.owner_emails,
+                )
+                if has_human:
+                    new_human_co = True
+                if attr in {"self", "shared"}:
+                    new_self += 1
+                elif attr == "other":
+                    new_other += 1
+                for line in stats_block.splitlines():
+                    if not line.strip():
+                        continue
+                    parts = line.split("\t", 2)
+                    if len(parts) != 3:
+                        continue
+                    rel_path = parts[2]
+                    if not path_allowed(rel_path, req.source.include_paths, req.source.exclude_paths):
+                        continue
+                    flags = touched.setdefault(rel_path, [False, False, False])
+                    if attr == "self":
+                        flags[0] = True
+                    elif attr == "shared":
+                        flags[1] = True
+                    elif attr == "other":
+                        flags[2] = True
+
+            if previous_mode == "solo_owner" and new_other == 0 and not new_human_co:
+                next_mode: str | None = "solo_owner"
+            elif previous_mode == "other_only" and new_self == 0:
+                next_mode = "other_only"
+            else:
+                next_mode = "mixed"
+
+            for rel_path, (t_self, t_shared, t_other) in touched.items():
+                if rel_path not in tree_set:
+                    continue
+                prev_val = cached.get(rel_path)
+                if prev_val is None and previous_mode == "solo_owner" and rel_path in previous_attributions:
+                    prev_val = "self"
+                cached[rel_path] = _merge_path_attribution(
+                    prev_val,
+                    touched_self=t_self,
+                    touched_shared=t_shared,
+                    touched_other=t_other,
+                )
+            for p in selected_paths:
+                if p not in cached:
+                    if next_mode == "solo_owner":
+                        cached[p] = "self"
+                    elif next_mode == "other_only":
+                        cached[p] = "other"
+            if all(p in cached for p in selected_paths):
+                return cached, next_mode
+
+    full = index_local_git_paths(req, target_sha, git_fn, tree_paths=tree_paths)
+    return {p: v for p, v in full.path_attributions.items() if p in tree_set}, full.authorship_mode
+
+
+def update_github_public_paths_incremental(
+    provider,
+    req,
+    base_sha: str | None,
+    target_sha: str,
+    *,
+    tree_paths: list[str],
+    selected_paths: list[str],
+    previous_mode: str | None,
+    previous_attributions: dict[str, str],
+    max_incremental_commits: int = 25,
+    prefix: str | None = None,
+) -> tuple[dict[str, str], str | None]:
+    """Incrementally update cached per-path attributions for a GitHub snapshot.
+
+    Uses a single ``/compare/{base}...{target}`` call when possible instead of
+    rescanning repository and component commit histories from scratch.
+    """
+    tree_set = set(tree_paths)
+    cached = {p: v for p, v in previous_attributions.items() if p in tree_set}
+    if not (req.owner_emails or req.owner_github_id is not None):
+        return {}, None
+
+    # Same target revision (e.g. resuming pending files): reuse cache with 0 API calls.
+    if base_sha == target_sha and (
+        previous_mode in {"solo_owner", "other_only"}
+        or all(p in cached for p in selected_paths)
+    ):
+        if previous_mode == "solo_owner":
+            for p in selected_paths:
+                cached.setdefault(p, "self")
+        elif previous_mode == "other_only":
+            for p in selected_paths:
+                cached.setdefault(p, "other")
+        return cached, previous_mode
+
+    if base_sha and previous_mode in {"solo_owner", "other_only", "mixed"}:
+        try:
+            if prefix is None:
+                prefix, _ = provider._repository(req)
+            resp = provider._get(req, prefix + f"/compare/{base_sha}...{target_sha}")
+            data = resp.data if isinstance(resp.data, dict) else {}
+            status = data.get("status")
+            commits = data.get("commits") if isinstance(data.get("commits"), list) else []
+            total_commits = int(data.get("total_commits") or len(commits))
+            if status in {"ahead", "identical"} and total_commits == len(commits):
+                derived: set[str] = set()
+                metas: list[CommitMeta] = []
+                for item in commits:
+                    if not isinstance(item, dict) or not item.get("sha"):
+                        continue
+                    metas.append(
+                        _record_github_commit(
+                            item,
+                            owner_emails=req.owner_emails,
+                            owner_github_id=req.owner_github_id,
+                            policy=req.policy,
+                            derived_emails=derived,
+                        )
+                    )
+                non_merge = [m for m in metas if not m.is_merge]
+                new_self = sum(1 for m in non_merge if m.attribution in {"self", "shared"})
+                new_other = sum(1 for m in non_merge if m.attribution == "other")
+                new_human_co = any(m.has_human_coauthor for m in non_merge)
+
+                if previous_mode == "solo_owner" and new_other == 0 and not new_human_co:
+                    for p in selected_paths:
+                        cached[p] = "self"
+                    return cached, "solo_owner"
+
+                if previous_mode == "other_only" and new_self == 0:
+                    for p in selected_paths:
+                        cached[p] = "other"
+                    return cached, "other_only"
+
+                if len(non_merge) <= max_incremental_commits:
+                    touched: dict[str, list[bool]] = {}
+                    detail_ok = True
+                    for meta in non_merge:
+                        try:
+                            detail = provider._get(
+                                req, prefix + "/commits/" + meta.sha, {"per_page": "100", "page": "1"}
+                            )
+                            detail_data = detail.data if isinstance(detail.data, dict) else {}
+                            if 'rel="next"' in detail.headers.get("link", ""):
+                                detail_ok = False
+                                break
+                            for file_item in detail_data.get("files") or []:
+                                fname = (
+                                    file_item.get("filename")
+                                    if isinstance(file_item, dict)
+                                    else None
+                                )
+                                if not fname or not path_allowed(
+                                    fname, req.source.include_paths, req.source.exclude_paths
+                                ):
+                                    continue
+                                flags = touched.setdefault(fname, [False, False, False])
+                                if meta.attribution == "self":
+                                    flags[0] = True
+                                elif meta.attribution == "shared":
+                                    flags[1] = True
+                                elif meta.attribution == "other":
+                                    flags[2] = True
+                        except TracefolioError:
+                            detail_ok = False
+                            break
+
+                    if detail_ok:
+                        for rel_path, (t_self, t_shared, t_other) in touched.items():
+                            if rel_path not in tree_set:
+                                continue
+                            cached[rel_path] = _merge_path_attribution(
+                                cached.get(rel_path),
+                                touched_self=t_self,
+                                touched_shared=t_shared,
+                                touched_other=t_other,
+                            )
+                        unresolved = [p for p in selected_paths if p not in cached]
+                        if not unresolved:
+                            return cached, "mixed"
+                        partial = index_github_public_paths(
+                            provider,
+                            req,
+                            target_sha,
+                            tree_paths,
+                            detailed_components=False,
+                            target_paths=unresolved,
+                            prefix=prefix,
+                        )
+                        for p in unresolved:
+                            cached[p] = partial.attribution_for_path(p)
+                        return cached, "mixed"
+        except TracefolioError:
+            pass
+
+    full = index_github_public_paths(
+        provider,
+        req,
+        target_sha,
+        tree_paths,
+        detailed_components=False,
+        target_paths=selected_paths,
+        prefix=prefix,
+    )
+    for p, val in full.path_attributions.items():
+        if p in tree_set:
+            cached[p] = val
+    return cached, full.authorship_mode
 
 
 def _derive_support_assessment(
