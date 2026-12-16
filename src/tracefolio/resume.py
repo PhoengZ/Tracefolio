@@ -29,6 +29,96 @@ PAGE_SIZES_IN: dict[str, tuple[float, float]] = {
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
+_LENGTH_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*([a-zA-Z]+)\s*$")
+
+SPACING_CEILINGS: dict[str, tuple[float, str]] = {
+    "page.top_margin": (0.48, "in"),
+    "page.bottom_margin": (0.48, "in"),
+    "typography.line_spacing": (0.50, "em"),
+    "sections.space_between_regular_entries": (0.48, "em"),
+    "entries.highlights.space_between_items": (0.12, "em"),
+    "section_titles.space_above": (0.26, "cm"),
+}
+
+
+def _parse_length(raw: object) -> tuple[float, str] | None:
+    if not isinstance(raw, str):
+        return None
+    match = _LENGTH_RE.fullmatch(raw)
+    if not match:
+        return None
+    return float(match.group(1)), match.group(2).lower()
+
+
+def _convert_length(value: float, unit: str, target_unit: str, *, body_pt: float = 9.0) -> float | None:
+    if unit == target_unit:
+        return value
+    to_pt = {
+        "pt": 1.0,
+        "in": 72.0,
+        "cm": 72.0 / 2.54,
+        "mm": 72.0 / 25.4,
+        "em": body_pt,
+    }
+    if unit not in to_pt or target_unit not in to_pt:
+        return None
+    return value * to_pt[unit] / to_pt[target_unit]
+
+
+def audit_design_spacing(parsed_yaml: dict) -> dict:
+    """Deterministically audit RenderCV design spacing values against Hard Ceilings."""
+    design = parsed_yaml.get("design")
+    if not isinstance(design, dict):
+        return {"status": "PASS", "warnings": [], "values": {}}
+
+    typography = design.get("typography") if isinstance(design.get("typography"), dict) else {}
+    font_size = typography.get("font_size") if isinstance(typography.get("font_size"), dict) else {}
+    body_parsed = _parse_length(font_size.get("body"))
+    body_pt = (
+        _convert_length(body_parsed[0], body_parsed[1], "pt")
+        if body_parsed is not None
+        else None
+    ) or 9.0
+
+    page = design.get("page") if isinstance(design.get("page"), dict) else {}
+    sections = design.get("sections") if isinstance(design.get("sections"), dict) else {}
+    entries = design.get("entries") if isinstance(design.get("entries"), dict) else {}
+    highlights = entries.get("highlights") if isinstance(entries.get("highlights"), dict) else {}
+    section_titles = (
+        design.get("section_titles") if isinstance(design.get("section_titles"), dict) else {}
+    )
+
+    extracted: dict[str, object] = {
+        "page.top_margin": page.get("top_margin"),
+        "page.bottom_margin": page.get("bottom_margin"),
+        "typography.line_spacing": typography.get("line_spacing"),
+        "sections.space_between_regular_entries": sections.get("space_between_regular_entries"),
+        "entries.highlights.space_between_items": highlights.get("space_between_items"),
+        "section_titles.space_above": section_titles.get("space_above"),
+    }
+
+    values: dict[str, str] = {}
+    warnings: list[str] = []
+    for key, raw in extracted.items():
+        if raw is None:
+            continue
+        values[key] = str(raw).strip()
+        parsed = _parse_length(raw)
+        if parsed is None:
+            continue
+        max_val, max_unit = SPACING_CEILINGS[key]
+        converted = _convert_length(parsed[0], parsed[1], max_unit, body_pt=body_pt)
+        if converted is not None and converted > max_val + 1e-6:
+            warnings.append(
+                f"design.{key}={values[key]} exceeds hard ceiling {max_val:.2f}{max_unit}; "
+                "reset toward baseline and add evidenced content instead of inflating whitespace."
+            )
+
+    return {
+        "status": "WARN" if warnings else "PASS",
+        "warnings": warnings,
+        "values": values,
+    }
 
 
 @dataclass(frozen=True)
@@ -243,9 +333,11 @@ def check_resume_layout(
     page_size: str = "us-letter",
     ink_threshold: int = 245,
     min_margin_in: float = 0.32,
+    max_top_margin_in: float = 0.50,
     max_bottom_to_top_ratio: float = 1.45,
     max_vertical_delta_in: float = 0.22,
     max_bottom_tighter_than_top_in: float = 0.12,
+    add_content_delta_in: float = 0.30,
     force_stdlib: bool = False,
 ) -> LayoutMetrics:
     if page_size not in PAGE_SIZES_IN:
@@ -375,6 +467,11 @@ def check_resume_layout(
 
     if top_in < min_margin_in:
         failures.append(f"top_in={top_in:.3f}in is below min_margin_in={min_margin_in:.2f}in.")
+    if top_in > max_top_margin_in:
+        failures.append(
+            f"top_in={top_in:.3f}in exceeds max_top_margin_in={max_top_margin_in:.2f}in "
+            "(vertical margins inflated; reduce margins toward baseline and add evidenced content)."
+        )
     if bottom_in < min_margin_in:
         failures.append(f"bottom_in={bottom_in:.3f}in is below min_margin_in={min_margin_in:.2f}in.")
     if delta_in < -max_bottom_tighter_than_top_in:
@@ -398,7 +495,9 @@ def check_resume_layout(
             recommendation = "REDUCE_BOTTOM_CROWDING"
         elif top_in < min_margin_in:
             recommendation = "ADJUST_TOP_MARGIN"
-        elif delta_in >= 0.55:
+        elif top_in > max_top_margin_in:
+            recommendation = "REDUCE_MARGINS_AND_ADD_CONTENT"
+        elif delta_in >= add_content_delta_in:
             recommendation = "ADD_CONTENT_OR_INCREASE_VERTICAL_BALANCE"
         else:
             recommendation = "CALIBRATE_SYMMETRIC_MARGINS_OR_SPACING"
@@ -590,6 +689,7 @@ def render_resume(
     pdfs = sorted(out_dir.glob("*.pdf"))
     pngs = sorted(out_dir.glob("*.png"))
     layout = asdict(check_resume_layout(out_dir, page_size=page_size))
+    spacing_audit = audit_design_spacing(parsed)
     return {
         "status": "rendered",
         "output_dir": str(out_dir),
@@ -597,6 +697,7 @@ def render_resume(
         "pdf_files": [str(p) for p in pdfs],
         "png_files": [str(p) for p in pngs],
         "layout": layout,
+        "spacing_audit": spacing_audit,
     }
 
 

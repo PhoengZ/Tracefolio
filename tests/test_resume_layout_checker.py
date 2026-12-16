@@ -124,8 +124,9 @@ def test_bottom_whitespace_asymmetry_fails_with_clear_recommendation(tmp_path: P
     assert any("|bottom - top|" in f for f in metrics.failures)
 
 
-def test_moderate_bottom_excess_recommends_calibration(tmp_path: Path) -> None:
-    # top=0.38in, bottom=0.75in -> delta=+0.37in (< 0.55in), ratio=1.97x
+def test_moderate_bottom_excess_recommends_add_content_before_spacing(tmp_path: Path) -> None:
+    # top=0.38in, bottom=0.75in -> delta=+0.37in (>= 0.30in), ratio=1.97x
+    # Must recommend adding evidenced content before stretching vertical spacing.
     _write_synthetic_png(
         tmp_path / "Candidate_CV_1.png",
         width=850,
@@ -135,7 +136,69 @@ def test_moderate_bottom_excess_recommends_calibration(tmp_path: Path) -> None:
 
     metrics = checker.check_resume_layout(tmp_path, force_stdlib=True)
     assert metrics.status == "FAIL"
+    assert metrics.recommendation == "ADD_CONTENT_OR_INCREASE_VERTICAL_BALANCE"
+
+
+def test_small_bottom_residual_recommends_micro_calibration(tmp_path: Path) -> None:
+    # top=0.40in, bottom=0.66in -> delta=+0.26in (0.22in < delta < 0.30in), ratio=1.65x
+    _write_synthetic_png(
+        tmp_path / "Candidate_CV_1.png",
+        width=850,
+        height=1100,
+        ink_box=(45, 40, 805, 1034),
+    )
+
+    metrics = checker.check_resume_layout(tmp_path, force_stdlib=True)
+    assert metrics.status == "FAIL"
     assert metrics.recommendation == "CALIBRATE_SYMMETRIC_MARGINS_OR_SPACING"
+
+
+def test_inflated_top_margin_fails_reduce_margins_and_add_content(tmp_path: Path) -> None:
+    # Mirrors inflated v2 spacing: top=0.53in (> 0.50in cap), bottom=0.52in (ratio=0.98x)
+    _write_synthetic_png(
+        tmp_path / "Candidate_CV_1.png",
+        width=850,
+        height=1100,
+        ink_box=(45, 53, 805, 1048),
+    )
+
+    metrics = checker.check_resume_layout(tmp_path, force_stdlib=True)
+    assert metrics.status == "FAIL"
+    assert metrics.recommendation == "REDUCE_MARGINS_AND_ADD_CONTENT"
+    assert any("max_top_margin_in" in f for f in metrics.failures)
+
+
+def test_audit_design_spacing_passes_baseline_and_warns_on_inflation(tmp_path: Path) -> None:
+    baseline_yaml = {
+        "cv": {"name": "Synthetic Candidate"},
+        "design": {
+            "page": {"top_margin": "0.40in", "bottom_margin": "0.40in"},
+            "typography": {"font_size": {"body": "9pt"}, "line_spacing": "0.48em"},
+            "section_titles": {"space_above": "0.24cm"},
+            "sections": {"space_between_regular_entries": "0.44em"},
+            "entries": {"highlights": {"space_between_items": "0.10em"}},
+        },
+    }
+    ok = checker.audit_design_spacing(baseline_yaml)
+    assert ok["status"] == "PASS"
+    assert ok["warnings"] == []
+
+    inflated_yaml = {
+        "cv": {"name": "Synthetic Candidate"},
+        "design": {
+            "page": {"top_margin": "0.55in", "bottom_margin": "0.55in"},
+            "typography": {"font_size": {"body": "8.9pt"}, "line_spacing": "0.54em"},
+            "section_titles": {"space_above": "0.32cm"},
+            "sections": {"space_between_regular_entries": "0.55em"},
+            "entries": {"highlights": {"space_between_items": "0.17em"}},
+        },
+    }
+    warn = checker.audit_design_spacing(inflated_yaml)
+    assert warn["status"] == "WARN"
+    assert len(warn["warnings"]) == 6
+    assert any("page.top_margin" in w for w in warn["warnings"])
+    assert any("typography.line_spacing" in w for w in warn["warnings"])
+    assert any("entries.highlights.space_between_items" in w for w in warn["warnings"])
 
 
 def test_two_page_output_fails_tighten_to_one_page(tmp_path: Path) -> None:
@@ -208,6 +271,7 @@ def test_profile_and_render_resume_with_layout_check(tmp_path: Path) -> None:
     assert result["layout"]["status"] == "PASS"
     assert result["layout"]["top_in"] == 0.45
     assert result["layout"]["bottom_in"] == 0.48
+    assert result["spacing_audit"]["status"] == "PASS"
 
     checked = checker.check_layout_for_role(ws, role_slug="AI-Engineer")
     assert checked["status"] == "PASS"

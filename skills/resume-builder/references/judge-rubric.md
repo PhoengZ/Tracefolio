@@ -32,16 +32,18 @@ Consult this rubric during **Step 6 (LLM Judge & Revise Gate)** after generating
   - Off-track details that dilute the target role are trimmed rather than crowding out high-signal systems.
 - **FAIL (`BLOCKER`)** if core evidenced role keywords are missing or off-track filler dominates top entries.
 
-### Criterion 5 — Conciseness & Structural Hygiene (`BLOCKER` if structural violation, else `WARN`)
+### Criterion 5 — Conciseness, Information Density & Structural Hygiene (`BLOCKER` if structural or density violation, else `WARN`)
 - Bullets are scannable (1–2 rendered lines; no sub-bullets; no bloated 3+ line paragraphs).
+- Page-1 density is **content-first**: primary `PROJECTS` with rich verified evidence are not prematurely collapsed to 1 bullet while whitespace is padded via stretched margins or line spacing.
 - `TECHNICAL SKILLS` is compact (**3–4 rows max**).
 - `EXPERIENCE` and `PROJECTS` are strictly sorted **reverse-chronologically** (`Present` first, then descending `end_date`).
 - No `Summary`/`Objective` padding or `"References available upon request"`.
-- **FAIL (`BLOCKER`)** if ordering is wrong, sub-bullets exist, or `TECHNICAL SKILLS` exceeds 4 rows.
+- **FAIL (`BLOCKER`)** if ordering is wrong, sub-bullets exist, `TECHNICAL SKILLS` exceeds 4 rows, or primary evidenced projects are left at 1 bullet while spacing exceeds `rendercv-spec.md` Hard Ceilings.
 
-### Criterion 6 — Visual & 1-Page Pixel Layout (`BLOCKER` — Deterministic)
-- Latest `resume_render(action="render")` output has `png_count == 1` and `layout.status == "PASS"`.
-- **FAIL (`BLOCKER`)** on any non-`PASS` layout status or `png_count != 1`.
+### Criterion 6 — Visual, 1-Page Pixel Layout & Anti-Spacing-Inflation (`BLOCKER` — Deterministic)
+- Latest `resume_render(action="render")` output has `png_count == 1`, `layout.status == "PASS"` (`0.32in <= top_in <= 0.50in`, `bottom_in >= 0.32in`, `bottom/top <= 1.45`, `|bottom - top| <= 0.22in`), and **`spacing_audit.status == "PASS"`**.
+- All vertical spacing knobs stay within `rendercv-spec.md` Hard Ceilings (`top_margin/bottom_margin <= 0.48in`, `line_spacing <= 0.50em`, `space_between_regular_entries <= 0.48em`, `space_between_items <= 0.12em`, `section_titles.space_above <= 0.26cm`).
+- **FAIL (`BLOCKER`)** on any non-`PASS` `layout.status`, `png_count != 1`, `layout.recommendation == "REDUCE_MARGINS_AND_ADD_CONTENT"`, or `spacing_audit.status == "WARN"` (reset spacing back to baseline and restore evidenced bullets before re-rendering).
 
 ---
 
@@ -55,8 +57,8 @@ Produce a concise audit checklist before deciding whether to revise or deliver:
 - C2 Authorship & Privacy Honesty: PASS | BLOCKER
 - C3 Wording, Impact & De-AI Tone: PASS | WARN | BLOCKER
 - C4 Target-Role Fit & 6-Second Scan: PASS | WARN | BLOCKER
-- C5 Conciseness & Structural Hygiene: PASS | WARN | BLOCKER
-- C6 Visual & 1-Page Pixel Layout: PASS | BLOCKER (png_count=..., top_in=..., bottom_in=..., ratio=...)
+- C5 Conciseness, Density & Structural Hygiene: PASS | WARN | BLOCKER
+- C6 Visual, Layout & Anti-Spacing-Inflation: PASS | BLOCKER (png_count=..., top_in=..., bottom_in=..., ratio=..., spacing_audit=...)
 
 Findings (if any):
 1. [BLOCKER|WARN] <Section / Entry / Bullet #> — (<Criterion>): <Exact issue> → <Concrete fix>
@@ -66,9 +68,9 @@ Findings (if any):
 
 ## 3. Loop Governance & Stop Conditions
 
-1. **Zero `BLOCKER` findings + `layout.status == "PASS"`:** Stop and deliver the rendered PDF/PNG paths, final layout metrics, and a brief Judge summary (noting any non-blocking `WARN` items if relevant).
+1. **Zero `BLOCKER` findings + `layout.status == "PASS"` + `spacing_audit.status == "PASS"`:** Stop and deliver the rendered PDF/PNG paths, final layout metrics, and a brief Judge summary (noting any non-blocking `WARN` items if relevant).
 2. **One or more `BLOCKER` findings:**
    - Apply every `BLOCKER` fix (and quick `WARN` cleanups) directly to `rendercv_yaml`.
-   - **Mandatory Re-Render:** Call `resume_render(action="render", ...)` again after editing text so pixel layout symmetry (`png_count == 1` and `layout.status == "PASS"`) is re-verified on the revised wording.
+   - **Mandatory Re-Render:** Call `resume_render(action="render", ...)` again after editing text so pixel layout symmetry (`png_count == 1`, `layout.status == "PASS"`) and `spacing_audit.status == "PASS"` are re-verified on the revised wording.
    - Re-run this Judge Rubric on the updated output.
 3. **Loop Cap (Max 2 Judge-Revise Cycles):** Stop after at most 2 revision passes. If an external gap remains (for example, a project lacks verified metrics that only the user can provide), report it clearly alongside the best passing 1-page render rather than looping indefinitely or fabricating facts.
