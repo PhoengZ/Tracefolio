@@ -88,6 +88,8 @@ def test_skills_frontmatter_progressive_disclosure_and_references():
     assert (skills_dir / "evidence-analysis" / "references" / "measurement-rubric.md").is_file()
     assert (skills_dir / "evidence-analysis" / "references" / "proposal-schema.md").is_file()
     assert (skills_dir / "resume-builder" / "references" / "rendercv-spec.md").is_file()
+    assert (skills_dir / "resume-builder" / "references" / "writing-standards.md").is_file()
+    assert (skills_dir / "resume-builder" / "references" / "judge-rubric.md").is_file()
 
 
 def test_commands_rules_and_legacy_cli_removed():
