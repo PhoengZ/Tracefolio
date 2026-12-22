@@ -19,11 +19,12 @@ Consult this rubric during **Step 6 (LLM Judge & Revise Gate)** after generating
 - Every Markdown link (`[Name](url)`) points strictly to a confirmed **public** `https://` repository or website; private/local projects remain plain text with zero local paths or secrets exposed.
 - **FAIL (`BLOCKER`)** if authorship is inflated or any non-public/local locator is linked.
 
-### Criterion 3 — Wording, Impact Formula & De-AI Tone (`BLOCKER` if systemic/egregious, else `WARN`)
+### Criterion 3 — Wording, Formal Register & De-AI Tone (`BLOCKER` if systemic/egregious or internal jargon leaks, else `WARN`)
 - Every bullet follows `**Topic:** <Strong Verb> ...` and adheres to Mode A (XYZ/CAR with verified scope) or Mode B (Evidence-Safe technical scope) from `writing-standards.md`.
 - Zero passive job-duty starters (`Responsible for`, `Worked on`, `Helped with`, `Assisted in`), zero first-person pronouns (`I`, `me`, `my`, `we`), and zero AI-slop tells (`Spearheaded`, `Leveraged`, `Orchestrated`, `Synergized`, `Cutting-edge`, `Seamless`, `Robust`, or excessive em-dashes in bullet text).
+- **Formal External-Audience Register & Zero Internal Identifiers:** Zero colloquial/informal phrasing (`hitting`, `got`, `spun up`), zero raw internal `snake_case` dataset/script/table identifiers or opaque versioned codenames (`golden_v8`, `golden_v5`, `delete_move_file`, `ews_feature_ref`, internal stage codes), and zero casual prose abbreviations (`PG12`, `JS eval`) where standard technical names belong.
 - Verb tense is consistent (past tense for completed roles/projects; present/past used accurately for `Present` roles).
-- **FAIL (`BLOCKER`)** if any bullet uses passive duty wording, first-person pronouns, or clear AI-slop clichés.
+- **FAIL (`BLOCKER`)** if any bullet uses passive duty wording, first-person pronouns, clear AI-slop clichés, informal/colloquial verbs, or raw internal identifiers/dataset codenames.
 
 ### Criterion 4 — Target-Role Fit & 6-Second Scan (`BLOCKER` if misaligned, else `WARN`)
 - Compare directly against the **Target Role Rubric** synthesized in Step 2:
@@ -55,7 +56,7 @@ Produce a concise audit checklist before deciding whether to revise or deliver:
 ### Resume Judge Audit (Pass #<N>)
 - C1 Evidence & Metric Truthfulness: PASS | BLOCKER
 - C2 Authorship & Privacy Honesty: PASS | BLOCKER
-- C3 Wording, Impact & De-AI Tone: PASS | WARN | BLOCKER
+- C3 Wording, Formal Register & De-AI Tone: PASS | WARN | BLOCKER
 - C4 Target-Role Fit & 6-Second Scan: PASS | WARN | BLOCKER
 - C5 Conciseness, Density & Structural Hygiene: PASS | WARN | BLOCKER
 - C6 Visual, Layout & Anti-Spacing-Inflation: PASS | BLOCKER (png_count=..., top_in=..., bottom_in=..., ratio=..., spacing_audit=...)

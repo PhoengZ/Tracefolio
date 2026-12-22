@@ -24,7 +24,7 @@ Use web search to gather current hiring expectations for that exact role and sen
 3. Join `project_id`s with `experiences[].linked_project_ids` and `projects_meta[]`. Only link verified **public** URLs; never link local or private repositories. Omit AI-assistant names/co-author labels from resume drafts by default.
 
 ## Step 4 — Evidence Mapping & Content Blueprint Gate
-- Read `references/writing-standards.md` in this skill directory **before** drafting bullets (Dual-Mode XYZ/CAR + Evidence-Safe formula, hard engineering action verbs, ownership calibration, banned weak/AI-slop words, and few-shot examples).
+- Read `references/writing-standards.md` in this skill directory **before** drafting bullets (Dual-Mode XYZ/CAR + Evidence-Safe formula, hard engineering action verbs, ownership calibration, formal external-audience register with zero internal identifiers/codenames, banned weak/AI-slop words, and few-shot examples).
 - Allocate page-1 space in order: **`EXPERIENCE` -> `PROJECTS` -> compact `TECHNICAL SKILLS` (3–4 lines max)**.
 - Preserve every core system/deliverable in `EXPERIENCE` while reframing honestly toward the Step 2 Rubric and calibrating ownership verbs to `authorship_audit`.
 - Aim for **2 concise bullets (1–2 rendered lines each)** on primary `PROJECTS` that have rich verified evidence; collapse a project to 1 bullet only when strictly needed to prevent a 2-page overflow—never pre-trim projects to 1 bullet and then inflate whitespace to fill the page.
@@ -43,7 +43,7 @@ Use web search to gather current hiring expectations for that exact role and sen
    - **Stage B — Micro-Spacing Calibration (ONLY after Stage A is full and `CALIBRATE_SYMMETRIC_MARGINS_OR_SPACING` remains for a small `0.22in`–`0.30in` residual):** Nudge symmetric `top_margin == bottom_margin` and spacing upward slightly **strictly within Hard Ceilings** (`top_margin/bottom_margin <= 0.48in`, `line_spacing <= 0.50em`, `space_between_regular_entries <= 0.48em`, `space_between_items <= 0.12em`, `section_titles.space_above <= 0.26cm`), then re-render until `PASS`.
 
 ## Step 6 — LLM Judge & Revise Gate
-1. Read `references/judge-rubric.md` in this skill directory and run an **independent audit pass** across all 6 criteria (C1 Evidence & Metric Truthfulness, C2 Authorship & Privacy Honesty, C3 Wording/Impact & De-AI Tone, C4 Target-Role Fit & 6-Second Scan, C5 Conciseness & Structural Hygiene, C6 Visual, 1-Page Pixel Layout & Anti-Spacing-Inflation). Do **not** invent an arbitrary 0–100 ATS score.
+1. Read `references/judge-rubric.md` in this skill directory and run an **independent audit pass** across all 6 criteria (C1 Evidence & Metric Truthfulness, C2 Authorship & Privacy Honesty, C3 Wording, Formal Register & De-AI Tone, C4 Target-Role Fit & 6-Second Scan, C5 Conciseness & Structural Hygiene, C6 Visual, 1-Page Pixel Layout & Anti-Spacing-Inflation). Do **not** invent an arbitrary 0–100 ATS score.
 2. If any `BLOCKER` finding is raised:
    - Revise `rendercv_yaml` to resolve every `BLOCKER` (and quick `WARN` cleanups).
    - **Re-render via `resume_render(action="render", ...)`** so `png_count == 1`, `layout.status == "PASS"`, and `spacing_audit.status == "PASS"` are re-verified after text edits. If trimming orphan lines opens new bottom whitespace, apply **Stage A (Content-First Fill)** before touching spacing, then re-audit.

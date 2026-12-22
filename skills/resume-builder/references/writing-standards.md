@@ -2,7 +2,7 @@
 
 Consult this reference during **Step 4 (Content Blueprint)** and **Step 5 (Drafting `rendercv_yaml`)** before finalizing any `EXPERIENCE`, `PROJECTS`, or `TECHNICAL SKILLS` bullet.
 
-> **Core Principle:** Every bullet must be **active, concrete, evidence-grounded, and free of AI fluff**. Never invent numbers, upgrade team work into sole ownership, or pad lines with generic corporate buzzwords.
+> **Core Principle:** Every bullet must be **active, concrete, formal, evidence-grounded, and free of AI fluff or internal jargon**. Never invent numbers, upgrade team work into sole ownership, leak raw internal codenames, or pad lines with generic corporate buzzwords.
 
 ---
 
@@ -58,6 +58,12 @@ Recruiters and engineering managers flag these as generic AI filler:
 - Excessive em-dashes (`—`) inside bullet prose (reserve `—` for entry headers as defined in `rendercv-spec.md`; use commas or concise clauses inside bullets)
 - AI-assistant tool names/co-author labels (`Claude`, `Copilot`, `Gemini`, `ChatGPT`, `Codex`) unless the user explicitly asks to include them as a target technical skill
 
+### Formal External-Audience Register & No Internal Identifiers (MANDATORY)
+Write for external hiring managers and recruiters who have zero context on internal repository naming:
+- **No colloquial / informal phrasing:** Replace casual verbs and slang (`hitting`, `got`, `stuff`, `tweak`, `spun up`) with formal engineering prose (`achieving`, `reaching`, `configured`, `provisioned`).
+- **Sanitize internal identifiers & versioned codenames:** Never copy raw `snake_case` dataset names, internal script/file/table names, branch labels, or opaque stage codes directly from evidence into resume bullets (e.g., `golden_v8`, `golden_v5`, `delete_move_file`, `ews_feature_ref`, `Stage-6`). Translate them into standard, truthful external terminology without altering scope or numbers (e.g., `100-question golden_v8 runs` → `two 100-question curated evaluation benchmarks`; `delete_move_file` → `automated midnight temporary-file cleanup`).
+- **Avoid casual abbreviations in prose:** Prefer standard full technical names where space permits (`PostgreSQL 12` instead of `PG12`, `JavaScript` instead of `JS`, `evaluation` instead of `eval` inside bullet prose; well-known industry acronyms such as `SQL`, `RAG`, `MCP`, `ETL`, `CI/CD`, `OCR`, `OAuth 2.0`, `HTTP 429` remain acceptable).
+
 ---
 
 ## 4. Scannability, Tech-in-Context, Tense & 1-Page Density
@@ -83,7 +89,7 @@ Recruiters and engineering managers flag these as generic AI filler:
 
 ### Example 2 — AI / Evaluation Pipeline (Mode A: Executed Eval with Scope)
 - **Bad:** `**RAG:** Leveraged cutting-edge LLMs to spearhead a robust RAG system with high accuracy.`
-- **Good:** `**RAG Evaluation:** Built a hybrid BM25 + pgvector retrieval pipeline in Python and evaluated it on a 100-question golden set (LLM-judged), raising answerable pass rate from 68% to 82%.`
+- **Good:** `**RAG Evaluation:** Built a hybrid BM25 and pgvector retrieval pipeline in Python and evaluated it on a 100-question curated evaluation benchmark (LLM-judged), raising the answerable pass rate from 68% to 82%.`
 
 ### Example 3 — System Project Without Metrics Yet (Mode B: Evidence-Safe)
 - **Bad:** `**MCP Server:** Built an innovative MCP server that improved developer productivity by 50%.` *(fabricated metric)*
@@ -96,3 +102,7 @@ Recruiters and engineering managers flag these as generic AI filler:
 ### Example 5 — Ownership Calibration (Team Repo per `authorship_audit`)
 - **Bad:** `**Platform:** Architected the entire e-commerce analytics platform from scratch.` *(when user authored only the ingestion worker)*
 - **Good:** `**Event Ingestion:** Implemented the Kafka consumer worker and PostgreSQL upsert pipeline in Python, handling schema validation and dead-letter retries.`
+
+### Example 6 — Formal Register & Internal-Identifier Sanitization
+- **Bad:** `**SQL MCP:** Architected a 10-tool MCP server, hitting 87.2%–91.5% answerable on two 100-question golden_v8 runs, with a JS eval driver and PG12 DDL checks.` *(informal verb `hitting`, raw internal dataset codename `golden_v8`, casual abbreviations `JS eval` / `PG12`)*
+- **Good:** `**SQL MCP Service:** Architected a 10-tool read-only Python MCP server achieving an 87.2%–91.5% answerable pass rate across two 100-question curated evaluation benchmarks, paired with a JavaScript evaluation runner and PostgreSQL 12 DDL compatibility checks.`
