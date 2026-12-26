@@ -95,6 +95,31 @@ All personal state stays **outside** this plugin repository under `~/.tracefolio
 - GitHub OAuth tokens are stored exclusively in the **OS Keyring** and never printed to stdout, stderr, state JSON, or LLM context.
 - Optional offline review workbench: open [tools/work-feedback.html](tools/work-feedback.html) directly in a local browser (zero network calls) to inspect exported portfolio JSON visually.
 
+## Git commit collection
+
+In `commits` mode, local Git and GitHub collect changes regardless of file,
+message, diff or cumulative source size. Existing byte-limit settings in older
+configurations are accepted. GitHub collection reconstructs missing text patches
+from the parent and current revisions when the API provides the files.
+`max_commits_per_run` controls the number of commits per batch. Sync resumes
+from the saved queue. Investigation packets use their own `max_packet_bytes`.
+
+## Snapshot directory selection
+
+Use the [snapshot reading skill](skills/snapshot-reading/SKILL.md) before snapshot sync.
+List eligible filenames without reading file contents or advancing state, then
+collect the selected tree. Replace the example IDs with those from `portfolio_status`.
+
+```python
+evidence_collect(project_ids=["demo"], scan_only=True)
+evidence_collect(project_ids=["demo"], exclude_dirs={"code": ["lib/external", "cache"]})
+```
+
+Follow `next_offset` with `offset` until null. To select only specific directories,
+use `include_dirs={"code": ["src", "tests"]}`. Both maps accept literal relative
+directory paths per source. The saved selection is reused until replaced.
+Set `exclude_dirs={"code": []}` to reset it. Configured path and privacy rules still apply.
+
 ## MCP Tools Surface (14 Focused Tools)
 
 1. **Auth:** `github_auth_start`, `github_auth_complete`, `github_auth_status`

@@ -29,7 +29,25 @@ class EvidenceRecord(Artifact):
     supersedes_evidence_id: str | None = None
 
 
+class SnapshotScope(StrictModel):
+    include_dirs: list[str] = Field(default_factory=list)
+    exclude_dirs: list[str] = Field(default_factory=list)
+
+    def allows(self, path: str) -> bool:
+        parents = path.split("/")[:-1]
+        directories = {"/".join(parents[:i]) for i in range(1, len(parents) + 1)}
+        return (not directories.intersection(self.exclude_dirs)
+                and (not self.include_dirs or bool(directories.intersection(self.include_dirs))))
+
+    def descend(self, directory: str) -> bool:
+        if directory in self.exclude_dirs:
+            return False
+        return (self.allows(directory + "/file")
+                or any(d.startswith(directory + "/") for d in self.include_dirs))
+
+
 class SourceCursor(Artifact):
+    snapshot_scope: SnapshotScope = Field(default_factory=SnapshotScope)
     collection_mode: Literal['commits', 'snapshot'] | None = None
     fingerprint: str = ""
     head: str | None = None

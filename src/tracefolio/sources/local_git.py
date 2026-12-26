@@ -11,7 +11,6 @@ from ..contracts.common import to_utc
 from ..contracts.evidence import CollectionResult, ContextResult, SourceCursor
 from ..errors import TracefolioError
 from ..privacy import path_allowed, safe_relative
-from ..semantic import semantic_outline_payload
 from .base import (
     ContextRequest,
     SourceRequest,
@@ -20,7 +19,6 @@ from .base import (
     is_permanent_content_error,
 )
 from .notebooks import filter_changed_cells, normalize_text
-from .pdfs import is_document_artifact
 
 
 def git(request: SourceRequest, *args: str, optional=False) -> bytes | None:
@@ -48,27 +46,18 @@ class LocalGitProvider:
             raise TracefolioError("git_root_required",
                                   "Bind the repository root and narrow scope using include paths.")
 
-    def _blob(self, req, revision, path, max_bytes=None):
+    def _blob(self, req, revision, path):
         if revision is None:
-            return "", {}, 0
+            return "", {}
         safe_relative(path)
         spec = f"{revision}:{path}"
-        size_raw = git(req, "cat-file", "-s", spec, optional=True)
-        if size_raw is None:
-            return "", {}, 0
-        size = int(size_raw.strip())
-        if max_bytes is not None and size > max_bytes:
-            raise TracefolioError("source_byte_budget", exit_code=3)
-        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
-                 else req.limits.max_text_file_bytes)
-        if size > limit:
-            raise TracefolioError("content_budget", exit_code=3)
+        if git(req, "cat-file", "-e", spec, optional=True) is None:
+            return "", {}
         mode = git(req, "ls-tree", revision, "--", path) or b""
         if mode.startswith(b"120000"):
             raise TracefolioError("symlink_not_followed", exit_code=3)
         raw = git(req, "cat-file", "blob", spec)
-        text, metadata = normalize_text(raw, path, req.limits)
-        return text, metadata, size
+        return normalize_text(raw, path, req.limits, full_content=True)
 
     def text_at(self, req, revision, path):
         if not path_allowed(path, req.source.include_paths, req.source.exclude_paths):
@@ -81,40 +70,17 @@ class LocalGitProvider:
         if not path_allowed(request.path, req.source.include_paths, req.source.exclude_paths):
             raise TracefolioError("context_out_of_scope")
         self._require_root(req)
-        text, metadata, _ = self._blob(req, request.revision, request.path)
+        text, metadata = self._blob(req, request.revision, request.path)
         return ContextResult(
             evidence=[evidence(req, request.revision, request.path, text, origin="context",
                                **metadata)],
             coverage=coverage(req, request.revision, True),
         )
 
-    def _snapshot_blob(self, req: SourceRequest, revision: str, path: str, max_bytes: int):
+    def _snapshot_blob(self, req: SourceRequest, revision: str, path: str):
         safe_relative(path)
-        spec = f"{revision}:{path}"
-        size_raw = git(req, "cat-file", "-s", spec, optional=True)
-        if size_raw is None:
-            raise TracefolioError("source_missing", exit_code=3)
-        size = int(size_raw.strip())
-        if size > max_bytes:
-            raise TracefolioError("source_byte_budget", exit_code=3)
-        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
-                 else req.limits.max_text_file_bytes)
-        raw = git(req, "cat-file", "blob", spec)
-        if size <= limit:
-            text, metadata = normalize_text(raw, path, req.limits)
-            return text, metadata, size, "complete"
-        if is_document_artifact(path):
-            text, metadata = normalize_text(raw, path, req.limits)
-        else:
-            if b"\x00" in raw:
-                raise TracefolioError("binary_not_supported", exit_code=3)
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                raise TracefolioError("invalid_utf8", exit_code=3) from None
-            metadata = {}
-        outlined = semantic_outline_payload(path, text, limit)
-        return outlined, metadata, size, "partial"
+        raw = git(req, "cat-file", "blob", f"{revision}:{path}")
+        return normalize_text(raw, path, req.limits, full_content=True)
 
     def _activity_bounds(self, req: SourceRequest, target: str,
                          previous: SourceCursor) -> tuple[str | None, str | None, str | None]:
@@ -138,15 +104,44 @@ class LocalGitProvider:
             return previous.first_activity_at, previous.last_activity_at, previous.activity_source
         return min(candidates), max(candidates), "git_commit_dates"
 
+    def _resolve_head(self, req):
+        self._require_root(req)
+        return git(req, "rev-parse", "--verify", "--end-of-options",
+                   f"{req.source.ref or 'HEAD'}^{{commit}}").decode().strip()
+
+    def _snapshot_tree(self, req, target):
+        raw_tree = git(req, "ls-tree", "-r", "-z", target).decode("utf-8", "replace").split("\0")
+        tree_blobs: dict[str, str] = {}
+        limitations: list[str] = []
+        for entry in raw_tree:
+            if not entry or "\t" not in entry:
+                continue
+            header, path = entry.split("\t", 1)
+            if not req.snapshot_path(path):
+                continue
+            parts = header.split()
+            if len(parts) < 3:
+                continue
+            mode, _, blob_sha = parts[0], parts[1], parts[2]
+            if parts[1] != "blob":
+                continue
+            if mode == "120000":
+                limitations.append("symlink_not_followed")
+                continue
+            tree_blobs[path] = blob_sha
+        return tree_blobs, limitations
+
+    def scan_paths(self, req: SourceRequest) -> list[str]:
+        current = self._resolve_head(req)
+        blobs, _ = self._snapshot_tree(req, current)
+        return sorted(blobs)
+
     def _collect_snapshot(self, req: SourceRequest,
                           previous: SourceCursor | None) -> CollectionResult:
-        self._require_root(req)
         previous = previous or SourceCursor()
-        if not previous.inventory and not previous.baseline:
-            previous = SourceCursor(fingerprint=previous.fingerprint)
-        current = git(req, "rev-parse", "--verify", "--end-of-options",
-                      f"{req.source.ref or 'HEAD'}^{{commit}}").decode().strip()
-        if previous.head == current and not previous.pending and not previous.target:
+        current = self._resolve_head(req)
+        if (previous.head == current and not previous.pending and not previous.target
+                and previous.snapshot_scope == req.snapshot_scope):
             cursor = previous
             if previous.first_activity_at is None or previous.last_activity_at is None:
                 first_at, last_at, src = self._activity_bounds(req, current, previous)
@@ -163,32 +158,21 @@ class LocalGitProvider:
                 fast_path=True,
             )
         target = previous.target if (previous.target and previous.pending) else current
-        raw_tree = git(req, "ls-tree", "-r", "-z", target).decode("utf-8", "replace").split("\0")
-        tree_blobs: dict[str, str] = {}
-        limitations: list[str] = []
-        for entry in raw_tree:
-            if not entry or "\t" not in entry:
-                continue
-            header, path = entry.split("\t", 1)
-            if not path_allowed(path, req.source.include_paths, req.source.exclude_paths):
-                continue
-            parts = header.split()
-            if len(parts) < 3:
-                continue
-            mode, _, blob_sha = parts[0], parts[1], parts[2]
-            if mode == "120000":
-                limitations.append("symlink_not_followed")
-                continue
-            tree_blobs[path] = blob_sha
+        tree_blobs, limitations = self._snapshot_tree(req, target)
 
         baseline = dict(previous.baseline if (previous.target == target and previous.pending)
                         else previous.inventory)
+        # Commit collection saves a completed SHA without per-file hashes. Rebuild
+        # the comparison tree only when HEAD advances or the selected scope changes.
+        if previous.head and not baseline and not previous.target:
+            before, _ = self._snapshot_tree(req, previous.head)
+            baseline = {p: sha for p, sha in before.items() if previous.snapshot_scope.allows(p)}
         if previous.target == target and previous.pending:
-            names = [p for p in previous.pending if p in tree_blobs]
+            selected = [p for p in previous.pending if p in tree_blobs]
             inventory = dict(previous.inventory)
             skipped = {p: r for p, r in previous.skipped.items() if p in tree_blobs}
         else:
-            names = [p for p, sha in sorted(tree_blobs.items()) if baseline.get(p) != sha]
+            selected = [p for p, sha in sorted(tree_blobs.items()) if baseline.get(p) != sha]
             inventory = {p: sha for p, sha in tree_blobs.items() if baseline.get(p) == sha}
             skipped = {
                 p: r
@@ -196,7 +180,6 @@ class LocalGitProvider:
                 if p in tree_blobs and baseline.get(p) == tree_blobs[p]
             }
 
-        selected = names[:req.limits.max_files_per_source]
         if selected and req.owner_emails:
             path_attributions, authorship_mode = update_local_git_paths_incremental(
                 req,
@@ -217,15 +200,12 @@ class LocalGitProvider:
             authorship_head = previous.authorship_head
 
         records, retry, invalidated = [], [], []
-        total = 0
         for path in selected:
             try:
-                text, metadata, size, comp = self._snapshot_blob(
-                    req, target, path, req.limits.max_total_source_bytes - total)
-                total += size
+                text, metadata = self._snapshot_blob(req, target, path)
                 attr = path_attributions.get(path, "unverified")
                 records.append(evidence(req, target, path, text, origin="snapshot",
-                                        attribution=attr, completeness=comp, **metadata))
+                                        attribution=attr, **metadata))
                 inventory[path] = tree_blobs[path]
                 skipped.pop(path, None)
                 invalidated.append(path)
@@ -236,11 +216,8 @@ class LocalGitProvider:
                     skipped[path] = error.code
                     continue
                 retry.append(path)
-                if error.code == "source_byte_budget":
-                    retry.extend(selected[selected.index(path) + 1:])
-                    break
 
-        pending = retry + names[len(selected):]
+        pending = retry
         if not pending:
             for deleted_path in sorted(baseline.keys() - tree_blobs.keys()):
                 if deleted_path in previous.skipped:
@@ -280,10 +257,8 @@ class LocalGitProvider:
     def collect_source(self, req: SourceRequest, previous: SourceCursor | None) -> CollectionResult:
         if req.source.collection_mode == "snapshot":
             return self._collect_snapshot(req, previous)
-        self._require_root(req)
         previous = previous or SourceCursor()
-        current = git(req, "rev-parse", "--verify", "--end-of-options",
-                      f"{req.source.ref or 'HEAD'}^{{commit}}").decode().strip()
+        current = self._resolve_head(req)
         warnings = []
         if previous.pending:
             target, remaining = previous.target, list(previous.pending)
@@ -313,14 +288,8 @@ class LocalGitProvider:
             remaining = git(req, "rev-list", "--topo-order", "--reverse",
                             revision_range).decode().splitlines()
         records, pending, paths, limitations = [], [], [], []
-        total = 0
         selected = remaining[:req.limits.max_commits_per_run]
         for sha in selected:
-            commit_size = int(git(req, "cat-file", "-s", sha))
-            if commit_size > req.limits.max_text_file_bytes:
-                pending.append(sha)
-                limitations.append("commit_message_budget")
-                continue
             meta = git(req, "show", "-s", "--format=%ae%n%P%n%B", sha).decode("utf-8", "replace")
             email, parents_line, message = meta.split("\n", 2)
             parents = parents_line.split()
@@ -334,7 +303,7 @@ class LocalGitProvider:
             delta_args = [parent, sha] if parent else ["--root", sha]
             raw_paths = git(req, "diff-tree", "--no-commit-id", "--name-status", "-r", "-z",
                             "-M", *delta_args).decode("utf-8", "replace").split("\0")
-            commit_ok, commit_bytes = True, 0
+            commit_ok = True
             first_in_commit = True
             full_msg = message.strip()
             subject = full_msg.splitlines()[0] if full_msg else ""
@@ -363,20 +332,12 @@ class LocalGitProvider:
                         diff = ""
                         metadata = {}
                     else:
-                        before, before_meta, old_size = self._blob(
-                            req, parent, old_path, max_bytes=req.limits.max_total_source_bytes - total)
-                        total += old_size
-                        after, after_meta, new_size = self._blob(
-                            req, sha, path, max_bytes=req.limits.max_total_source_bytes - total)
-                        total += new_size
+                        before, before_meta = self._blob(req, parent, old_path)
+                        after, after_meta = self._blob(req, sha, path)
                         metadata = filter_changed_cells(before_meta, after_meta)
                         diff = "".join(difflib.unified_diff(
                             before.splitlines(True), after.splitlines(True),
                             fromfile="before", tofile="after", n=1))
-                    commit_bytes += len(diff.encode())
-                    if (commit_bytes > req.limits.max_diff_bytes_per_commit
-                            or total > req.limits.max_total_source_bytes):
-                        raise TracefolioError("diff_budget", exit_code=3)
                     label = "merge_context" if len(parents) > 1 else "commit"
                     msg_text = full_msg if first_in_commit else subject
                     first_in_commit = False

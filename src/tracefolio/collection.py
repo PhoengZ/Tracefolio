@@ -1,9 +1,9 @@
 from dataclasses import dataclass
 
 from .contracts.common import Coverage, SourceCoverage
-from .contracts.evidence import CollectionManifest, SourceCursor
+from .contracts.evidence import CollectionManifest, SnapshotScope, SourceCursor
 from .errors import TracefolioError
-from .privacy import path_allowed
+from .privacy import path_allowed, safe_relative, sanitize_text
 from .sources.base import digest
 from .sources.github_api import GitHubApiProvider
 from .sources.local_directory import LocalDirectoryProvider
@@ -73,10 +73,104 @@ def _meaningful(state):
     return data
 
 
-def collect_projects(config, project_ids, *, providers=None, mode=None):
+def scan_snapshot(config, project_ids, providers=None, offset=0):
+    """List eligible relative names only. Never open blobs or advance collection state."""
+    if len(project_ids) != 1 or offset < 0:
+        raise TracefolioError("invalid_scan_scope")
+    store = StateStore.open(config, read_only=True)
+    project_id = project_ids[0]
+    route = next((p for p in config.registry.projects if p.project_id == project_id and p.enabled),
+                 None)
+    if route is None:
+        raise TracefolioError("unknown_project")
+    entries = []
+    for source in route.sources:
+        req = store.source_request(project_id, source.source_id)
+        req.source = source.model_copy(update={"collection_mode": "snapshot"})
+        provider = (providers or {}).get(source.kind) or provider_for(source.kind)
+        entries.extend((source.source_id, path) for path in provider.scan_paths(req))
+    page = entries[offset:offset + 500]
+    paths = {}
+    for source_id, path in page:
+        paths.setdefault(source_id, []).append(path)
+    end = offset + len(page)
+    return {"project_id": project_id, "paths": paths, "file_count": len(entries),
+            "next_offset": end if end < len(entries) else None}
+
+
+def _directories(values, policy):
+    paths = set()
+    for raw in values:
+        path = raw.removesuffix("/")
+        if (safe_relative(path) != path or any(c in path for c in "*?[]")
+                or not path.isprintable() or sanitize_text(path, policy).text != path):
+            raise TracefolioError("invalid_snapshot_directory")
+        paths.add(path)
+    return sorted(paths)
+
+
+def _snapshot_scopes(config, project_ids, include_dirs, exclude_dirs):
+    if include_dirs is None and exclude_dirs is None:
+        return {}
+    if len(project_ids) != 1:
+        raise TracefolioError("snapshot_scope_requires_one_project")
+    project = next(p for p in config.registry.projects if p.project_id == project_ids[0])
+    scopes = {}
+    for source_id in set(include_dirs or {}) | set(exclude_dirs or {}):
+        if not any(s.source_id == source_id for s in project.sources):
+            raise TracefolioError("unknown_source")
+        scopes[source_id] = SnapshotScope(
+            include_dirs=_directories((include_dirs or {}).get(source_id, []), config.policy),
+            exclude_dirs=_directories((exclude_dirs or {}).get(source_id, []), config.policy),
+        )
+    return scopes
+
+
+def _prior_route(config, project, ledger):
+    """Recognize a change to configured Git modes without masking other route edits."""
+    sources = []
+    for source in project.sources:
+        state = ledger.sources.get(source.source_id)
+        if state and state.fingerprint != source_fingerprint(config, project, source):
+            other = "snapshot" if source.collection_mode == "commits" else "commits"
+            candidate = source.model_copy(update={"collection_mode": other})
+            if state.fingerprint == source_fingerprint(config, project, candidate):
+                source = candidate
+        sources.append(source)
+    return project.model_copy(update={"sources": sources})
+
+
+def _snapshot_pending(store, ids, req):
+    kept = []
+    for eid in ids:
+        record = store.read_evidence(eid)
+        if (record.source_id == req.source.source_id and record.origin == "snapshot"
+                and record.source_relative_path
+                and not req.snapshot_scope.allows(record.source_relative_path)):
+            continue
+        kept.append(eid)
+    return kept
+
+
+def _rescope(cursor, scope):
+    # A narrower scan is not a file deletion. Keep hashes only for overlapping paths.
+    inventory = cursor.baseline if cursor.target else cursor.inventory
+    return SourceCursor(
+        fingerprint=cursor.fingerprint, collection_mode="snapshot", snapshot_scope=scope,
+        inventory={p: sha for p, sha in inventory.items() if scope.allows(p)},
+        skipped={p: reason for p, reason in cursor.skipped.items() if scope.allows(p)},
+        file_stats={p: pair for p, pair in cursor.file_stats.items() if scope.allows(p)},
+    )
+
+
+def collect_projects(config, project_ids, *, providers=None, mode=None,
+                     include_dirs=None, exclude_dirs=None):
     lookup = {p.project_id: p for p in config.registry.projects}
     if any(p not in lookup for p in project_ids):
         raise TracefolioError("unknown_project")
+    scopes = _snapshot_scopes(config, project_ids, include_dirs, exclude_dirs)
+    if scopes and mode == "commits":
+        raise TracefolioError("snapshot_scope_requires_snapshot")
     store = StateStore.open(config)
     reports = []
     for project_id in project_ids:
@@ -95,32 +189,53 @@ def collect_projects(config, project_ids, *, providers=None, mode=None):
                 revisited_count = 0
                 source_reports = []
                 all_fast_path = bool(project.sources)
-                for source in project.sources:
+                prior_route = _prior_route(config, project, ledger)
+                for source, prior_source in zip(project.sources, prior_route.sources, strict=True):
                     req = store.source_request(project_id, source.source_id)
                     fingerprint = source_fingerprint(config, project, source)
                     old = ledger.sources.get(source.source_id)
-                    previous = old.cursor if old and old.fingerprint == fingerprint else None
+                    default_changed = prior_source.collection_mode != source.collection_mode
+                    previous = old.cursor if old and (old.fingerprint == fingerprint
+                                                      or default_changed) else None
                     remembered = (previous.collection_mode or
                                   ('snapshot' if previous.inventory or previous.baseline else None)
                                   if previous else None)
-                    effective_mode = mode or remembered or source.collection_mode
+                    effective_mode = mode or (source.collection_mode if default_changed else
+                                              remembered or source.collection_mode)
+                    if source.kind == "local_directory":
+                        effective_mode = "snapshot"
                     req.source = req.source.model_copy(update={'collection_mode': effective_mode})
-                    if remembered and effective_mode != remembered:
-                        previous = None
+                    if previous and remembered != effective_mode and (
+                        previous.pending or previous.target or previous.baseline
+                    ):
+                        # Snapshot retries contain paths, history retries contain SHAs.
+                        # Only the completed HEAD is safe to carry across an interrupted run.
+                        previous = SourceCursor(
+                            head=previous.head, fingerprint=previous.fingerprint,
+                            snapshot_scope=previous.snapshot_scope, collection_mode=effective_mode,
+                        )
                     if old and previous is None:
                         changed_sources.add(source.source_id)
+                    if previous:
+                        req.snapshot_scope = previous.snapshot_scope
+                    if effective_mode == "snapshot":
+                        req.snapshot_scope = scopes.get(source.source_id, req.snapshot_scope)
+                        if (previous and previous.snapshot_scope != req.snapshot_scope
+                                and (previous.inventory or not previous.head
+                                     or source.kind == "local_directory")):
+                            previous = _rescope(previous, req.snapshot_scope)
+                    elif source.source_id in scopes:
+                        raise TracefolioError("snapshot_scope_requires_snapshot")
                     try:
                         provider = (providers or {}).get(source.kind) or provider_for(source.kind)
                         result = provider.collect_source(req, previous)
                         if not result.fast_path:
                             all_fast_path = False
-                        if (req.source.collection_mode == "snapshot"
-                                and (old is None or not old.cursor.inventory)):
-                            ledger.pending_analysis = [
-                                eid for eid in ledger.pending_analysis
-                                if not (store.read_evidence(eid).source_id == source.source_id
-                                        and store.read_evidence(eid).origin == "git_commit")
-                            ]
+                        if (effective_mode == "snapshot" and old
+                                and old.cursor.snapshot_scope != req.snapshot_scope):
+                            ledger.pending_analysis = _snapshot_pending(
+                                store, ledger.pending_analysis, req)
+                        result.cursor.snapshot_scope = req.snapshot_scope
                         result.cursor.fingerprint = fingerprint
                         result.cursor.collection_mode = effective_mode
                         ledger.sources[source.source_id] = SourceState(
@@ -158,8 +273,10 @@ def collect_projects(config, project_ids, *, providers=None, mode=None):
                     except Exception as error:  # noqa: BLE001 - isolate unsafe provider errors
                         all_fast_path = False
                         code = error.code if isinstance(error, TracefolioError) else "source_failed"
+                        failed_cursor = previous or SourceCursor(
+                            collection_mode=effective_mode, snapshot_scope=req.snapshot_scope)
                         ledger.sources[source.source_id] = SourceState(
-                            cursor=previous or SourceCursor(), fingerprint=fingerprint,
+                            cursor=failed_cursor, fingerprint=fingerprint,
                             errors=[code], coverage=Coverage(state="unavailable",
                                 sources=[SourceCoverage(source_id=source.source_id,
                                     collection_state="unavailable", limitations=[code])]))
@@ -177,7 +294,7 @@ def collect_projects(config, project_ids, *, providers=None, mode=None):
                 ledger.reconciliation_sources = [s for s in ledger.reconciliation_sources
                                                  if s in active_sources]
                 if generation:
-                    if ledger.route_fingerprint not in valid_project_fingerprints(config, project):
+                    if ledger.route_fingerprint not in valid_project_fingerprints(config, prior_route):
                         invalidated.update(w.work_id for w in generation.works)
                     for work in generation.works:
                         relevant = set()

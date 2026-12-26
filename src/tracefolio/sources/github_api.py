@@ -27,17 +27,14 @@ from ..contracts.evidence import CollectionResult, ContextResult, SourceCursor
 from ..errors import TracefolioError
 from ..privacy import path_allowed
 from ..private_config import REPOSITORY
-from ..semantic import semantic_outline_payload
 from .base import (
     ContextRequest,
     SourceRequest,
-    canonical,
     coverage,
     evidence,
     is_permanent_content_error,
 )
 from .notebooks import filter_changed_cells, normalize_text
-from .pdfs import is_document_artifact
 
 
 @dataclass
@@ -68,7 +65,7 @@ def _is_rate_limited(status: int | None, headers: dict[str, str], body: str) -> 
 
 
 class GitHubHttpClient:
-    """Bounded, safe HTTPS client for api.github.com backed by OAuth Keyring / env tokens."""
+    """HTTPS client for api.github.com backed by OAuth Keyring / env tokens."""
 
     def __init__(
         self,
@@ -96,7 +93,8 @@ class GitHubHttpClient:
         )
         return token
 
-    def _request_json(self, path: str, params: dict[str, str] | None = None) -> ApiResponse:
+    def _request_json(self, path: str, params: dict[str, str] | None = None,
+                      *, full_content=False) -> ApiResponse:
         endpoint = self.api_base + path + ("?" + urlencode(params) if params else "")
         headers = {
             "Accept": "application/vnd.github+json",
@@ -110,8 +108,8 @@ class GitHubHttpClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                raw = resp.read(self.response_limit + 1)
-                if len(raw) > self.response_limit:
+                raw = resp.read() if full_content else resp.read(self.response_limit + 1)
+                if not full_content and len(raw) > self.response_limit:
                     raise TracefolioError("github_response_budget", exit_code=3)
                 body = raw.decode("utf-8")
         except urllib.error.HTTPError as exc:
@@ -138,7 +136,8 @@ class GitHubHttpClient:
             raise TracefolioError("github_invalid_json", exit_code=3) from None
         return ApiResponse(data=data, headers=resp_headers, byte_count=len(raw))
 
-    def get_json(self, path: str, params: dict[str, str] | None = None) -> ApiResponse:
+    def get_json(self, path: str, params: dict[str, str] | None = None,
+                 *, full_content=False) -> ApiResponse:
         if (
             not isinstance(path, str)
             or not path.startswith("/repos/")
@@ -146,7 +145,7 @@ class GitHubHttpClient:
             or ".." in path.split("/")
         ):
             raise TracefolioError("invalid_repository")
-        return self._request_json(path, params)
+        return self._request_json(path, params, full_content=full_content)
 
     def get_authenticated_user(self) -> dict:
         token = self._resolve_token()
@@ -213,19 +212,14 @@ class GitHubApiProvider:
 
     def __init__(self, transport=None):
         self.api = transport or GitHubHttpClient()
-        self._spent = 0
 
     def _get(self, req, path, params=None):
-        remaining = req.limits.max_total_source_bytes - self._spent
-        if remaining <= 0:
-            raise TracefolioError("source_byte_budget", exit_code=3)
-        if hasattr(self.api, "response_limit"):
-            self.api.response_limit = min(16777216, remaining)
-        response = self.api.get_json(path, params or {})
-        self._spent += response.byte_count or len(canonical(response.data))
-        if self._spent > req.limits.max_total_source_bytes:
-            raise TracefolioError("source_byte_budget", exit_code=3)
-        return response
+        # Limit metadata responses separately from commits, comparisons and file content.
+        endpoint = path.split("/", 4)[-1]
+        if (req.source.collection_mode == "commits" and isinstance(self.api, GitHubHttpClient)
+                and endpoint.startswith(("commits", "compare/", "contents/", "git/blobs/"))):
+            return self.api.get_json(path, params or {}, full_content=True)
+        return self.api.get_json(path, params or {})
 
     def _repository(self, req: SourceRequest):
         if not REPOSITORY.fullmatch(req.locator) or req.locator.split("/")[1] in {".", ".."}:
@@ -253,21 +247,21 @@ class GitHubApiProvider:
             raise TracefolioError("context_out_of_scope")
         item = self._get(req, prefix + "/contents/" + quote(path, safe="/"),
                          {"ref": sha}).data
-        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
-                 else req.limits.max_text_file_bytes)
-        if not isinstance(item, dict) or item.get("type") != "file" or item.get("size", limit + 1) > limit:
+        if not isinstance(item, dict) or item.get("type") != "file":
             raise TracefolioError("github_content_unavailable", exit_code=3)
         if item.get("encoding") != "base64":
-            item = self._get(req, prefix + "/git/blobs/" + item["sha"]).data
+            blob_sha = item.get("sha")
+            if not isinstance(blob_sha, str) or not blob_sha:
+                raise TracefolioError("github_content_unavailable", exit_code=3)
+            return self._blob(req, prefix, blob_sha, path)
         try:
             raw = base64.b64decode("".join(item["content"].split()), validate=True)
         except (ValueError, KeyError, TypeError):
             raise TracefolioError("github_content_unavailable", exit_code=3) from None
-        return normalize_text(raw, path, req.limits)
+        return normalize_text(raw, path, req.limits, full_content=True)
 
     def read_context(self, request: ContextRequest) -> ContextResult:
         req = request.source_request
-        self._spent = 0
         if not path_allowed(request.path, req.source.include_paths, req.source.exclude_paths):
             raise TracefolioError("context_out_of_scope")
         prefix, _ = self._repository(req)
@@ -276,12 +270,7 @@ class GitHubApiProvider:
             evidence=[evidence(req, request.revision, request.path, text, origin="context",
                                **metadata)], coverage=coverage(req, request.revision, True))
 
-    def _snapshot_blob(self, req: SourceRequest, prefix: str, blob_sha: str,
-                       path: str, size: int):
-        limit = (req.limits.max_notebook_bytes if is_document_artifact(path)
-                 else req.limits.max_text_file_bytes)
-        if is_document_artifact(path) and size > limit:
-            raise TracefolioError("github_content_unavailable", exit_code=3)
+    def _blob(self, req: SourceRequest, prefix: str, blob_sha: str, path: str):
         item = self._get(req, prefix + "/git/blobs/" + blob_sha).data
         if not isinstance(item, dict) or item.get("encoding") != "base64":
             raise TracefolioError("github_content_unavailable", exit_code=3)
@@ -289,18 +278,7 @@ class GitHubApiProvider:
             raw = base64.b64decode("".join(item["content"].split()), validate=True)
         except (ValueError, KeyError, TypeError):
             raise TracefolioError("github_content_unavailable", exit_code=3) from None
-        if len(raw) <= limit:
-            text, metadata = normalize_text(raw, path, req.limits)
-            return text, metadata, "complete"
-        if is_document_artifact(path):
-            raise TracefolioError("github_content_unavailable", exit_code=3)
-        if b"\x00" in raw:
-            raise TracefolioError("binary_not_supported", exit_code=3)
-        try:
-            full_text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise TracefolioError("invalid_utf8", exit_code=3) from None
-        return semantic_outline_payload(path, full_text, limit), {}, "partial"
+        return normalize_text(raw, path, req.limits, full_content=True)
 
     def _activity_bounds(self, repo: dict, commit_data: dict | None,
                          previous: SourceCursor,
@@ -326,18 +304,51 @@ class GitHubApiProvider:
                else "github_repo_and_head_dates")
         return min(candidates), max(candidates), src
 
-    def _collect_snapshot(self, req: SourceRequest,
-                          previous: SourceCursor | None) -> CollectionResult:
-        previous = previous or SourceCursor()
-        if not previous.inventory and not previous.baseline:
-            previous = SourceCursor(fingerprint=previous.fingerprint)
+    def _snapshot_ref(self, req):
         prefix, repo = self._repository(req)
         ref = req.source.ref
         if ref in {None, "default"}:
             ref = repo["default_branch"]
-        commit_data = self._get(req, prefix + "/commits/" + quote(ref, safe="")).data
+        return prefix, repo, quote(ref, safe="")
+
+    def _snapshot_head(self, req):
+        prefix, repo, ref = self._snapshot_ref(req)
+        commit_data = self._get(req, prefix + "/commits/" + ref).data
         current = commit_data["sha"]
-        if previous.head == current and not previous.pending and not previous.target:
+        return prefix, repo, commit_data, current
+
+    def _snapshot_tree(self, req, prefix, target):
+        limitations = []
+        tree_data = self._get(req, prefix + "/git/trees/" + target, {"recursive": "1"}).data
+        if not isinstance(tree_data, dict) or not isinstance(tree_data.get("tree"), list):
+            raise TracefolioError("github_invalid_json", exit_code=3)
+        if tree_data.get("truncated"):
+            raise TracefolioError("github_tree_truncated", exit_code=3)
+        tree_blobs: dict[str, str] = {}
+        for node in tree_data["tree"]:
+            if not isinstance(node, dict):
+                continue
+            path = node.get("path", "")
+            if not path or not req.snapshot_path(path):
+                continue
+            if node.get("mode") == "120000":
+                limitations.append("symlink_not_followed")
+                continue
+            if node.get("type") == "blob" and isinstance(node.get("sha"), str):
+                tree_blobs[path] = node["sha"]
+        return tree_blobs, limitations
+
+    def scan_paths(self, req: SourceRequest) -> list[str]:
+        prefix, _, current = self._snapshot_ref(req)
+        blobs, _ = self._snapshot_tree(req, prefix, current)
+        return sorted(blobs)
+
+    def _collect_snapshot(self, req: SourceRequest,
+                          previous: SourceCursor | None) -> CollectionResult:
+        previous = previous or SourceCursor()
+        prefix, repo, commit_data, current = self._snapshot_head(req)
+        if (previous.head == current and not previous.pending and not previous.target
+                and previous.snapshot_scope == req.snapshot_scope):
             cursor = previous
             if previous.first_activity_at is None or previous.last_activity_at is None:
                 first_at, last_at, src = self._activity_bounds(repo, commit_data, previous)
@@ -354,41 +365,30 @@ class GitHubApiProvider:
                 fast_path=True,
             )
         target = previous.target if (previous.target and previous.pending) else current
-        limitations, records, invalidated = [], [], []
-        tree_data = self._get(req, prefix + "/git/trees/" + target, {"recursive": "1"}).data
-        if not isinstance(tree_data, dict) or not isinstance(tree_data.get("tree"), list):
-            raise TracefolioError("github_invalid_json", exit_code=3)
-        if tree_data.get("truncated"):
-            limitations.append("github_tree_truncated")
-        tree_blobs: dict[str, tuple[str, int]] = {}
-        for node in tree_data["tree"]:
-            if not isinstance(node, dict):
-                continue
-            path = node.get("path", "")
-            if not path or not path_allowed(path, req.source.include_paths, req.source.exclude_paths):
-                continue
-            if node.get("mode") == "120000":
-                limitations.append("symlink_not_followed")
-                continue
-            if node.get("type") == "blob" and isinstance(node.get("sha"), str):
-                tree_blobs[path] = (node["sha"], int(node.get("size") or 0))
+        records, invalidated = [], []
+        tree_blobs, limitations = self._snapshot_tree(req, prefix, target)
 
         baseline = dict(previous.baseline if (previous.target == target and previous.pending)
                         else previous.inventory)
+        # Commit collection saves a completed SHA without per-file hashes. Rebuild
+        # the comparison tree only when HEAD advances or the selected scope changes.
+        if previous.head and not baseline and not previous.target:
+            before, _ = self._snapshot_tree(req, prefix, previous.head)
+            baseline = {p: sha for p, sha in before.items() if previous.snapshot_scope.allows(p)}
         if previous.target == target and previous.pending:
             names = [p for p in previous.pending if p in tree_blobs]
             inventory = dict(previous.inventory)
             skipped = {p: r for p, r in previous.skipped.items() if p in tree_blobs}
         else:
-            names = [p for p, (sha, _) in sorted(tree_blobs.items()) if baseline.get(p) != sha]
-            inventory = {p: sha for p, (sha, _) in tree_blobs.items() if baseline.get(p) == sha}
+            names = [p for p, sha in sorted(tree_blobs.items()) if baseline.get(p) != sha]
+            inventory = {p: sha for p, sha in tree_blobs.items() if baseline.get(p) == sha}
             skipped = {
                 p: r
                 for p, r in previous.skipped.items()
-                if p in tree_blobs and baseline.get(p) == tree_blobs[p][0]
+                if p in tree_blobs and baseline.get(p) == tree_blobs[p]
             }
 
-        selected = names[:req.limits.max_files_per_source]
+        selected = names
         if selected and (req.owner_emails or req.owner_github_id is not None):
             path_attributions, authorship_mode = update_github_public_paths_incremental(
                 self,
@@ -411,12 +411,12 @@ class GitHubApiProvider:
 
         retry = []
         for idx, path in enumerate(selected):
-            blob_sha, size = tree_blobs[path]
+            blob_sha = tree_blobs[path]
             try:
-                text, metadata, comp = self._snapshot_blob(req, prefix, blob_sha, path, size)
+                text, metadata = self._blob(req, prefix, blob_sha, path)
                 attr = path_attributions.get(path, "unverified")
                 records.append(evidence(req, target, path, text, origin="snapshot",
-                                        attribution=attr, completeness=comp, **metadata))
+                                        attribution=attr, **metadata))
                 inventory[path] = blob_sha
                 skipped.pop(path, None)
                 invalidated.append(path)
@@ -430,11 +430,11 @@ class GitHubApiProvider:
                     limitations.append(f"retry_after_seconds:{error.retry_after}")
                 retry.append(path)
                 if error.code in {"github_rate_limited", "github_unavailable",
-                                  "source_byte_budget", "github_response_budget"}:
+                                  "github_response_budget"}:
                     retry.extend(selected[idx + 1:])
                     break
 
-        pending = retry + names[len(selected):]
+        pending = retry
         if not pending:
             for deleted_path in sorted(baseline.keys() - tree_blobs.keys()):
                 if deleted_path in previous.skipped:
@@ -470,7 +470,6 @@ class GitHubApiProvider:
         )
 
     def collect_source(self, req: SourceRequest, previous: SourceCursor | None) -> CollectionResult:
-        self._spent = 0
         if req.source.collection_mode == "snapshot":
             return self._collect_snapshot(req, previous)
         previous = previous or SourceCursor()
@@ -571,7 +570,6 @@ class GitHubApiProvider:
                         github_author_id=gh_author_id,
                         owner_github_id=req.owner_github_id,
                     )
-                    commit_bytes = 0
                     ok = True
                     stop = False
                     first_in_commit = True
@@ -591,7 +589,12 @@ class GitHubApiProvider:
                             if not path_allowed(previous_path, req.source.include_paths,
                                                 req.source.exclude_paths):
                                 raise TracefolioError("rename_source_out_of_scope", exit_code=3)
-                            if path.endswith(".ipynb"):
+                            patch = item.get("patch")
+                            if item.get("status") == "renamed" and item.get("changes") == 0:
+                                patch = ""
+                            # GitHub can omit the patch for a large text change. Fetch the
+                            # pinned sides of the change through the same scoped content reader.
+                            if path.endswith(".ipynb") or patch is None:
                                 before, before_meta = "", {}
                                 if parents and item["status"] != "added":
                                     before, before_meta = self._text(req, prefix, parents[0]["sha"],
@@ -603,16 +606,6 @@ class GitHubApiProvider:
                                 patch = "".join(difflib.unified_diff(
                                     before.splitlines(True), after.splitlines(True),
                                     fromfile="before", tofile="after", n=1))
-                            else:
-                                patch = item.get("patch")
-                                if patch is None:
-                                    if item.get("status") == "renamed" and item.get("changes", 0) == 0:
-                                        patch = ""
-                                    else:
-                                        raise TracefolioError("github_missing_patch", exit_code=3)
-                            commit_bytes += len(patch.encode())
-                            if commit_bytes > req.limits.max_diff_bytes_per_commit:
-                                raise TracefolioError("diff_budget", exit_code=3)
                             label = "merge_context" if len(parents) > 1 else "commit"
                             msg_text = full_msg if first_in_commit else subject
                             first_in_commit = False
@@ -627,7 +620,7 @@ class GitHubApiProvider:
                                 limitations.append(f"retry_after_seconds:{error.retry_after}")
                             ok = False
                             if error.code in {"github_rate_limited", "github_unavailable",
-                                              "source_byte_budget", "github_response_budget"}:
+                                              "github_response_budget"}:
                                 stop = True
                                 break
                     if not ok:

@@ -67,6 +67,7 @@ def test_skills_frontmatter_progressive_disclosure_and_references():
     expected_skills = {
         "portfolio-onboarding",
         "evidence-analysis",
+        "snapshot-reading",
         "authorship-audit",
         "resume-builder",
     }

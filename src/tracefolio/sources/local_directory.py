@@ -6,8 +6,7 @@ from pathlib import Path
 from ..contracts.common import to_utc, utc_now
 from ..contracts.evidence import CollectionResult, ContextResult, SourceCursor
 from ..errors import TracefolioError
-from ..privacy import mandatory_allowed, path_allowed, resolve_allowed_path, sanitize_text
-from ..semantic import semantic_outline_payload
+from ..privacy import mandatory_allowed, path_allowed, resolve_allowed_path
 from .base import (
     ContextRequest,
     SourceRequest,
@@ -58,6 +57,27 @@ def _directory_mtime_bounds(root: str, paths) -> tuple[str | None, str | None, s
 
 
 class LocalDirectoryProvider:
+    def scan_paths(self, req: SourceRequest) -> list[str]:
+        walked = []
+        def walk_failed(_error):
+            raise TracefolioError("directory_scan_failed", exit_code=3)
+
+        for current, directories, files in os.walk(
+            req.locator, followlinks=False, onerror=walk_failed,
+        ):
+            relative = Path(current).relative_to(req.locator)
+            directories[:] = sorted(d for d in directories
+                if req.snapshot_scope.descend((relative / d).as_posix())
+                and mandatory_allowed((relative / d / "scope").as_posix())
+                and not (Path(current) / d).is_symlink()
+                and not (hasattr(Path(current) / d, "is_junction")
+                         and (Path(current) / d).is_junction()))
+            for name in files:
+                path = (relative / name).as_posix()
+                if req.snapshot_path(path) and not (Path(current) / name).is_symlink():
+                    walked.append(path)
+        return sorted(walked)
+
     def __init__(self):
         self._last_stat: list[int] | None = None
 
@@ -68,28 +88,18 @@ class LocalDirectoryProvider:
                  else req.limits.max_text_file_bytes)
         try:
             before = target.stat()
-            if remaining is not None and before.st_size > remaining:
+            if not req.full_snapshot and remaining is not None and before.st_size > remaining:
                 raise TracefolioError("source_byte_budget", exit_code=3)
-            allow_outline = (req.source.collection_mode == "snapshot"
-                             and not is_document_artifact(path))
-            if before.st_size > limit and not allow_outline:
+            if not req.full_snapshot and before.st_size > limit:
                 raise TracefolioError("content_budget", exit_code=3)
-            read_cap = before.st_size if allow_outline else limit
+            read_cap = before.st_size if req.full_snapshot else limit
             with target.open("rb") as handle:
                 raw = handle.read(read_cap + 1)
             after = target.stat()
             if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
                 raise TracefolioError("unstable_observation", exit_code=3)
             self._last_stat = [after.st_mtime_ns, after.st_size]
-            if before.st_size > limit and allow_outline:
-                if b"\x00" in raw:
-                    raise TracefolioError("binary_not_supported", exit_code=3)
-                try:
-                    full_text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    raise TracefolioError("invalid_utf8", exit_code=3) from None
-                return semantic_outline_payload(path, full_text, limit), {}, len(raw)
-            text, metadata = normalize_text(raw, path, req.limits)
+            text, metadata = normalize_text(raw, path, req.limits, full_content=req.full_snapshot)
             return text, metadata, len(raw)
         except FileNotFoundError:
             raise TracefolioError("source_missing", exit_code=3) from None
@@ -119,20 +129,7 @@ class LocalDirectoryProvider:
             skipped = dict(previous.skipped)
             file_stats = dict(previous.file_stats)
         else:
-            walked: list[str] = []
-            for current, directories, files in os.walk(req.locator, followlinks=False):
-                relative = Path(current).relative_to(req.locator)
-                directories[:] = sorted(d for d in directories
-                    if mandatory_allowed((relative / d / "scope").as_posix())
-                    and not (Path(current) / d).is_symlink()
-                    and not (hasattr(Path(current) / d, "is_junction")
-                             and (Path(current) / d).is_junction()))
-                for name in sorted(files):
-                    path = (relative / name).as_posix()
-                    if (path_allowed(path, req.source.include_paths, req.source.exclude_paths)
-                            and sanitize_text(path, req.policy).text == path):
-                        walked.append(path)
-            walked.sort()
+            walked = self.scan_paths(req)
             prev_obs_ns = _parse_utc_ns(previous.observed_at)
             names = []
             inventory = {}
@@ -161,7 +158,7 @@ class LocalDirectoryProvider:
                 else:
                     names.append(path)
             verification = []
-        selected = names[:req.limits.max_files_per_source]
+        selected = names if req.full_snapshot else names[:req.limits.max_files_per_source]
         records, retry, limitations, invalidated = [], [], [], []
         deletions = set()
 
@@ -181,7 +178,7 @@ class LocalDirectoryProvider:
                 text, metadata, size = self._read(
                     req, path, remaining=req.limits.max_total_source_bytes - total)
                 total += size
-                if total > req.limits.max_total_source_bytes:
+                if not req.full_snapshot and total > req.limits.max_total_source_bytes:
                     raise TracefolioError("source_byte_budget", exit_code=3)
                 content_hash = hashlib.sha256(text.encode()).hexdigest()
                 inventory[path] = content_hash
@@ -214,7 +211,7 @@ class LocalDirectoryProvider:
             slots = req.limits.max_files_per_source - len(selected)
             remaining_verification = []
             for index, path in enumerate(verification):
-                if index >= slots:
+                if not req.full_snapshot and index >= slots:
                     remaining_verification = verification[index:]
                     limitations.append("verification_pending")
                     break

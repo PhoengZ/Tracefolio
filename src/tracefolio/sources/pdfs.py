@@ -19,8 +19,8 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return raw.decode("utf-8", errors="ignore") + marker
 
 
-def normalize_pdf(raw: bytes, limits) -> tuple[str, dict]:
-    if len(raw) > limits.max_notebook_bytes:
+def normalize_pdf(raw: bytes, limits, *, full_content=False) -> tuple[str, dict]:
+    if not full_content and len(raw) > limits.max_notebook_bytes:
         raise TracefolioError("content_budget", exit_code=3)
     try:
         from pypdf import PdfReader
@@ -44,6 +44,6 @@ def normalize_pdf(raw: bytes, limits) -> tuple[str, dict]:
         raise TracefolioError("pdf_no_extractable_text", exit_code=3)
 
     text = "\n".join(pages)
-    if len(text.encode("utf-8")) > limits.max_text_file_bytes:
+    if not full_content and len(text.encode("utf-8")) > limits.max_text_file_bytes:
         text = _truncate_utf8(text, limits.max_text_file_bytes)
     return text, {"normalization": "pdf-text-v1"}

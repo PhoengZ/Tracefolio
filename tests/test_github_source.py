@@ -149,9 +149,79 @@ def test_public_repository_becoming_private_does_not_fallback_to_auth_or_local()
     assert first.cursor.head == SHA
 
 
+def test_commit_content_can_exceed_http_metadata_limit(monkeypatch):
+    import json
+
+    api = FakeGitHub()
+    api.files_pages[0][0]["patch"] = "@@ -0,0 +1 @@\n+" + "y" * 8192 + "end-marker"
+
+    class FakeResponse(io.BytesIO):
+        def __init__(self, data):
+            super().__init__(data)
+            self.headers = {}
+
+    def open_response(request, timeout):
+        path = urllib.parse.urlsplit(request.full_url).path
+        response = api.get_json(path)
+        return FakeResponse(json.dumps(response.data).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", open_response)
+    client = GitHubHttpClient(token="test-only", response_limit=1024)
+    result = GitHubPublicProvider(client).collect_source(req(), None)
+    assert result.cursor.head == SHA
+    assert result.evidence[0].payload.endswith("end-marker")
+
+
+def test_github_commits_ignore_previous_diff_and_total_byte_limits():
+    api = FakeGitHub()
+    api.files_pages[0][0]["patch"] = "@@ -0,0 +1 @@\n+" + "x" * 540000 + "end-marker"
+    request = req()
+    request.limits.max_diff_bytes_per_commit = 10
+    request.limits.max_total_source_bytes = 10
+    provider = GitHubPublicProvider(api)
+    result = provider.collect_source(request, None)
+    assert result.cursor.head == SHA and not result.cursor.pending
+    assert result.evidence[0].payload.endswith("end-marker")
+    assert provider.collect_source(request, result.cursor).fast_path
+
+
+def test_github_missing_text_patch_is_rebuilt_from_pinned_revisions():
+    api = FakeGitHub()
+    api.files_pages = [[{"filename": "main.py", "status": "modified", "changes": 2}]]
+    original = api.get_json
+
+    def content(path, params=None):
+        if "/contents/" in path:
+            assert params["ref"] in {SHA, OLDER}
+            raw = b"old = 1\n" if params["ref"] == OLDER else b"new = 2\n"
+            return ApiResponse({"type": "file", "size": len(raw), "encoding": "base64",
+                                "content": base64.b64encode(raw).decode()})
+        response = original(path, params)
+        if path.endswith("/commits/" + SHA):
+            response.data["parents"] = [{"sha": OLDER}]
+        return response
+
+    api.get_json = content
+    request = req()
+    request.limits.max_text_file_bytes = 1
+    result = GitHubPublicProvider(api).collect_source(request, None)
+    assert result.cursor.head == SHA and not result.cursor.pending
+    assert "-old = 1" in result.evidence[0].payload
+    assert "+new = 2" in result.evidence[0].payload
+
+
 def test_binary_missing_patch_is_a_gap():
     api = FakeGitHub()
     api.binary = True
+    original = api.get_json
+
+    def binary_content(path, params=None):
+        if "/contents/" in path:
+            return ApiResponse({"type": "file", "size": 3, "encoding": "base64",
+                                "content": base64.b64encode(b"a\x00b").decode()})
+        return original(path, params)
+
+    api.get_json = binary_content
     result = GitHubPublicProvider(api).collect_source(req(), None)
     assert result.coverage.state == "partial" and result.cursor.head is None
 
@@ -253,6 +323,34 @@ def test_inaccessible_comparison_base_reconciles_from_pinned_history():
     assert result.cursor.head == SHA
 
 
+def test_github_shared_head_and_snapshot_delta_after_commits():
+    from tracefolio.contracts.evidence import SourceCursor
+
+    api = FakeGitHub()
+    provider = GitHubPublicProvider(api)
+    request = req()
+    request.source.collection_mode = "snapshot"
+    at_head = provider.collect_source(request, SourceCursor(head=SHA, collection_mode="commits"))
+    assert at_head.fast_path and not at_head.evidence
+    assert not any("/git/trees/" in path for path, _ in api.calls)
+
+    original = api.get_json
+
+    def trees(path, params=None):
+        response = original(path, params)
+        if path.endswith("/git/trees/" + OLDER):
+            response.data["tree"].append({"path": "removed.py", "type": "blob", "sha": "old-blob"})
+        return response
+
+    api.get_json = trees
+    delta = provider.collect_source(request, SourceCursor(head=OLDER, collection_mode="commits"))
+    assert [e.source_relative_path for e in delta.evidence] == ["removed.py"]
+    assert not any("/git/blobs/" in path for path, _ in api.calls)
+    request.source.collection_mode = "commits"
+    same = provider.collect_source(request, delta.cursor)
+    assert same.fast_path and not same.evidence
+
+
 def test_github_snapshot_mode_uses_tree_and_blobs_without_commit_patches():
     api = FakeGitHub()
     api.binary = True  # Even if commit patches were missing, snapshot mode never queries commit patches
@@ -263,6 +361,21 @@ def test_github_snapshot_mode_uses_tree_and_blobs_without_commit_patches():
         "example/demo", Limits(), PrivacyPolicy(),
     )
     provider = GitHubPublicProvider(api)
+    original = api.get_json
+
+    def with_external(path, params=None):
+        response = original(path, params)
+        if "/git/trees/" in path:
+            response.data["tree"].append({"path": "external/generated.py", "type": "blob",
+                                          "sha": "blob-generated", "size": 60})
+        return response
+
+    api.get_json = with_external
+    assert provider.scan_paths(snap_req) == ["external/generated.py", "main.py"]
+    assert not any("/git/blobs/" in p or "/contents/" in p for p, _ in api.calls)
+    snap_req.snapshot_scope.exclude_dirs = ["external"]
+    snap_req.limits.max_text_file_bytes = 8
+    snap_req.limits.max_total_source_bytes = 10
     first = provider.collect_source(snap_req, None)
     assert first.coverage.state == "complete"
     assert len(first.evidence) == 1
