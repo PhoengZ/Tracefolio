@@ -1,4 +1,3 @@
-import difflib
 import os
 import subprocess
 from pathlib import Path
@@ -18,7 +17,8 @@ from .base import (
     evidence,
     is_permanent_content_error,
 )
-from .notebooks import filter_changed_cells, normalize_text
+from .changes import FileChange, collect_deltas
+from .notebooks import normalize_text
 
 
 def git(request: SourceRequest, *args: str, optional=False) -> bytes | None:
@@ -109,6 +109,34 @@ class LocalGitProvider:
         return git(req, "rev-parse", "--verify", "--end-of-options",
                    f"{req.source.ref or 'HEAD'}^{{commit}}").decode().strip()
 
+    def _changed_blobs(self, req, base, target):
+        """Return the new blob IDs for the net delta, with None for removals."""
+        raw = git(req, "diff", "--raw", "--no-abbrev", "-z", "--no-renames",
+                  "--no-ext-diff", "--no-textconv", base, target, "--")
+        fields = raw.decode("utf-8", "replace").split("\0")
+        changed = {}
+        for header, path in zip(fields[:-1:2], fields[1::2], strict=True):
+            if not req.snapshot_path(path):
+                continue
+            _, mode, _, sha, _ = header.split()
+            changed[path] = sha if mode.startswith("100") else None
+        return changed
+
+    def check_updates(self, req, cursor):
+        current = self._resolve_head(req)
+        if current == cursor.head:
+            return {"status": "unchanged", "current_head": current, "commit_count": 0,
+                    "paths": [], "path_count": 0}
+        info = {"current_head": current}
+        if not cursor.head:
+            return {**info, "status": "initial"}
+        if git(req, "merge-base", "--is-ancestor", cursor.head, current, optional=True) is None:
+            return {**info, "status": "diverged"}
+        count = int(git(req, "rev-list", "--count", f"{cursor.head}..{current}"))
+        paths = sorted(self._changed_blobs(req, cursor.head, current))
+        return {**info, "status": "changed", "commit_count": count,
+                "paths": paths[:200], "path_count": len(paths), "truncated": len(paths) > 200}
+
     def _snapshot_tree(self, req, target):
         raw_tree = git(req, "ls-tree", "-r", "-z", target).decode("utf-8", "replace").split("\0")
         tree_blobs: dict[str, str] = {}
@@ -158,15 +186,25 @@ class LocalGitProvider:
                 fast_path=True,
             )
         target = previous.target if (previous.target and previous.pending) else current
-        tree_blobs, limitations = self._snapshot_tree(req, target)
-
+        limitations = []
         baseline = dict(previous.baseline if (previous.target == target and previous.pending)
                         else previous.inventory)
-        # Commit collection saves a completed SHA without per-file hashes. Rebuild
-        # the comparison tree only when HEAD advances or the selected scope changes.
-        if previous.head and not baseline and not previous.target:
+        # A commits cursor has the completed SHA but no per-file inventory.
+        # Read its tree metadata once to recognize deletions across mode switches.
+        base_available = (previous.head and not previous.target
+                          and git(req, "cat-file", "-e", previous.head, optional=True) is not None)
+        if base_available and not baseline:
             before, _ = self._snapshot_tree(req, previous.head)
             baseline = {p: sha for p, sha in before.items() if previous.snapshot_scope.allows(p)}
+        if base_available and previous.snapshot_scope == req.snapshot_scope:
+            tree_blobs = dict(baseline)
+            for path, sha in self._changed_blobs(req, previous.head, target).items():
+                if sha is None:
+                    tree_blobs.pop(path, None)
+                else:
+                    tree_blobs[path] = sha
+        else:
+            tree_blobs, limitations = self._snapshot_tree(req, target)
         if previous.target == target and previous.pending:
             selected = [p for p in previous.pending if p in tree_blobs]
             inventory = dict(previous.inventory)
@@ -222,8 +260,13 @@ class LocalGitProvider:
             for deleted_path in sorted(baseline.keys() - tree_blobs.keys()):
                 if deleted_path in previous.skipped:
                     continue
-                records.append(evidence(req, "deleted-" + baseline[deleted_path], deleted_path,
-                                        "File deleted from source snapshot.", origin="snapshot"))
+                deleted = git(req, "log", "-1", "--no-renames", "--diff-filter=D",
+                              "--format=%H%n%B", target, "--", ":(literal)" + deleted_path,
+                              optional=True)
+                message = "File deleted from source snapshot."
+                if deleted:
+                    message += "\nDeletion commit: " + deleted.decode("utf-8", "replace").strip()
+                records.append(evidence(req, target, deleted_path, message, origin="snapshot"))
                 invalidated.append(deleted_path)
         else:
             limitations.append("pending_files")
@@ -287,8 +330,9 @@ class LocalGitProvider:
             revision_range = f"{base}..{target}" if base else target
             remaining = git(req, "rev-list", "--topo-order", "--reverse",
                             revision_range).decode().splitlines()
-        records, pending, paths, limitations = [], [], [], []
+        pending, limitations = [], []
         selected = remaining[:req.limits.max_commits_per_run]
+        changes = []
         for sha in selected:
             meta = git(req, "show", "-s", "--format=%ae%n%P%n%B", sha).decode("utf-8", "replace")
             email, parents_line, message = meta.split("\n", 2)
@@ -321,35 +365,25 @@ class LocalGitProvider:
                     index += 2
                 if not path_allowed(path, req.source.include_paths, req.source.exclude_paths):
                     continue
-                paths.append(path)
-                if old_path != path:
-                    paths.append(old_path)
                 try:
                     if old_path != path and not path_allowed(
                             old_path, req.source.include_paths, req.source.exclude_paths):
                         raise TracefolioError("rename_source_out_of_scope", exit_code=3)
-                    if status == "R100" and not path.endswith(".ipynb"):
-                        diff = ""
-                        metadata = {}
-                    else:
-                        before, before_meta = self._blob(req, parent, old_path)
-                        after, after_meta = self._blob(req, sha, path)
-                        metadata = filter_changed_cells(before_meta, after_meta)
-                        diff = "".join(difflib.unified_diff(
-                            before.splitlines(True), after.splitlines(True),
-                            fromfile="before", tofile="after", n=1))
                     label = "merge_context" if len(parents) > 1 else "commit"
                     msg_text = full_msg if first_in_commit else subject
                     first_in_commit = False
-                    change_desc = f"{status} {old_path} -> {path}" if old_path != path else status
-                    payload = f"{label}: {msg_text}\nchange: {change_desc}\n{diff}"
-                    records.append(evidence(req, sha, path, payload, origin="git_commit",
-                                            attribution=attribution, **metadata))
+                    changes.append(FileChange(
+                        sha, parent, path, old_path, status, f"{label}: {msg_text}", attribution,
+                        patch="" if status == "R100" else None,
+                    ))
                 except TracefolioError as error:
                     commit_ok = False
                     limitations.append(error.code)
             if not commit_ok:
                 pending.append(sha)
+        records, paths, failed = collect_deltas(
+            req, changes, lambda revision, path: self._blob(req, revision, path), limitations)
+        pending = [sha for sha in selected if sha in failed or sha in pending]
         pending.extend(remaining[len(selected):])
         if pending:
             limitations.append("pending_commits")

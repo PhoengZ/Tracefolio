@@ -44,6 +44,87 @@ def request(root, kind="local_git", **limits):
     )
 
 
+def test_history_reads_only_endpoints_and_keeps_intermediate_intent(repo, monkeypatch):
+    import tracefolio.sources.local_git as local
+    from tracefolio.contracts.evidence import SourceCursor
+
+    base = git(repo, "rev-parse", "HEAD")
+    commit(repo, "intermediate = 1\n", "add temporary path")
+    commit(repo, "intermediate = 2\n", "correct initial change")
+    target = commit(repo, "final_value = 3\n", "finish feature")
+    provider = LocalGitProvider()
+    reads = []
+    original = provider._blob
+
+    def track(req, revision, path):
+        reads.append((revision, path))
+        return original(req, revision, path)
+
+    monkeypatch.setattr(provider, "_blob", track)
+    result = provider.collect_source(request(repo), SourceCursor(head=base))
+    assert result.cursor.head == target
+    assert reads == [(base, "main.py"), (target, "main.py")]
+    payloads = [r.payload for r in result.evidence]
+    assert len([text for text in payloads if "@@" in text]) == 1
+    assert "add temporary path" in payloads[0] and "correct initial change" in payloads[1]
+    assert "final_value = 3" in payloads[-1]
+    assert "intermediate =" not in "".join(payloads)
+    assert local.git(request(repo), "rev-parse", "HEAD").decode().strip() == target
+
+
+def test_reverted_path_retains_messages_and_no_net_patch(repo):
+    from tracefolio.contracts.evidence import SourceCursor
+
+    base = git(repo, "rev-parse", "HEAD")
+    original = (repo / "main.py").read_text()
+    commit(repo, "trial = 7\n", "introduce experiment")
+    commit(repo, original, "revert after evaluation")
+    result = LocalGitProvider().collect_source(request(repo), SourceCursor(head=base))
+    payload = "\n".join(record.payload for record in result.evidence)
+    assert len(result.evidence) == 2
+    assert "introduce experiment" in payload and "revert after evaluation" in payload
+    assert "trial = 7" not in payload and "@@" not in payload
+
+
+def test_snapshot_delta_skips_reverts_and_unchanged_blobs(repo, monkeypatch):
+    source = request(repo)
+    source.source.collection_mode = "snapshot"
+    provider = LocalGitProvider()
+    original = provider.collect_source(source, None)
+    commit(repo, "value = 2\n", "temporary edit")
+    commit(repo, "value = 1\n", "revert")
+    commit(repo, "feature = 1\n", "first", "feature.py")
+    commit(repo, "feature = 2\n", "second", "feature.py")
+    reads = []
+    read = provider._snapshot_blob
+
+    def observed(req, revision, path):
+        reads.append(path)
+        return read(req, revision, path)
+
+    monkeypatch.setattr(provider, "_snapshot_blob", observed)
+    monkeypatch.setattr(provider, "_snapshot_tree", lambda *_: pytest.fail("scanned full Git tree"))
+    delta = provider.collect_source(source, original.cursor)
+    assert reads == ["feature.py"]
+    assert len(delta.evidence) == 1 and "feature = 2" in delta.evidence[0].payload
+    assert provider.collect_source(source, delta.cursor).fast_path
+
+
+def test_snapshot_deletion_records_the_pinned_message(repo):
+    source = request(repo)
+    source.source.collection_mode = "snapshot"
+    provider = LocalGitProvider()
+    original = provider.collect_source(source, None)
+    git(repo, "rm", "-q", "main.py")
+    git(repo, "commit", "-qm", "removed after replacing old entry point")
+    target = git(repo, "rev-parse", "HEAD")
+    result = provider.collect_source(source, original.cursor)
+    assert len(result.evidence) == 1
+    deleted = result.evidence[0]
+    assert deleted.revision == target
+    assert "removed after replacing old entry point" in deleted.payload
+
+
 def test_message_and_actual_diff_are_collected(repo):
     commit(repo, "checkpoint = 10\n", "vague update")
     result = LocalGitProvider().collect_source(request(repo), None)

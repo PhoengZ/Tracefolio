@@ -241,6 +241,7 @@ def collect_projects(config, project_ids, *, providers=None, mode=None,
                         ledger.sources[source.source_id] = SourceState(
                             cursor=result.cursor, coverage=result.coverage, fingerprint=fingerprint)
                         source_reports.append({
+                            "warnings": sorted(set(result.warnings)),
                             "source_id": source.source_id,
                             "collection_mode": effective_mode,
                             "head": result.cursor.head,

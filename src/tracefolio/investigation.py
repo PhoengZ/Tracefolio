@@ -195,7 +195,8 @@ def extend_packet(store: StateStore, request: ContextRequest, *, providers=None)
             raise TracefolioError("stale_packet")
         req = store.source_request(packet.project_id, request.source_request.source.source_id)
         state = ledger.sources.get(req.source.source_id)
-        if state and not state.cursor.snapshot_scope.allows(request.path):
+        if (state and state.cursor.collection_mode == "snapshot"
+                and not state.cursor.snapshot_scope.allows(request.path)):
             raise TracefolioError("context_out_of_scope")
         if not path_allowed(request.path, req.source.include_paths, req.source.exclude_paths):
             raise TracefolioError("context_out_of_scope")

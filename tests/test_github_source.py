@@ -34,6 +34,8 @@ class FakeGitHub:
     def get_json(self, path, params=None):
         params = params or {}
         self.calls.append((path, params))
+        if path.endswith("/pulls"):
+            return ApiResponse([])
         page = int(params.get("page", 1))
         if path == "/repos/example/demo":
             return ApiResponse({"private": self.private, "default_branch": "main",
@@ -79,6 +81,118 @@ def req():
     return SourceRequest("demo", SourceRoute(
         source_id="code", kind="github_public", repository_env="TRACEFOLIO_DEMO_REPO",
         include_paths=["**/*.py", "*.ipynb"]), "example/demo", Limits(), PrivacyPolicy())
+
+
+def test_github_update_check_compares_pinned_head_and_limits_paths():
+    from tracefolio.contracts.evidence import SourceCursor
+
+    api = FakeGitHub()
+    original = api.get_json
+
+    def compare(path, params=None):
+        if "/compare/" in path:
+            assert path.endswith(OLDER + "..." + SHA)
+            return ApiResponse({"status": "ahead", "total_commits": 3, "files": [
+                {"filename": "main.py"}, {"filename": ".env"}, {"filename": "ignored.txt"}]})
+        return original(path, params)
+
+    api.get_json = compare
+    provider = GitHubPublicProvider(api)
+    assert provider.check_updates(req(), SourceCursor(head=SHA))["status"] == "unchanged"
+    result = provider.check_updates(req(), SourceCursor(head=OLDER))
+    assert result["commit_count"] == 3 and result["paths"] == ["main.py"]
+    assert not any("/git/blobs/" in path or path.endswith("/pulls") for path, _ in api.calls)
+
+
+def test_github_snapshot_delta_only_fetches_changed_content_and_deletion_context():
+    from tracefolio.contracts.evidence import SourceCursor
+
+    api = FakeGitHub()
+    original = api.get_json
+
+    def changes(path, params=None):
+        if "/compare/" in path:
+            return ApiResponse({"status": "ahead", "files": [
+                {"filename": "main.py", "status": "modified"},
+                {"filename": "old.py", "status": "removed"}]})
+        if path.endswith("/commits") and params.get("path") == "old.py":
+            assert params["sha"] == SHA
+            return ApiResponse([{"sha": SHA, "commit": {"message": "Retire old adapter"}}])
+        if path.endswith("/pulls"):
+            return ApiResponse([{"number": 9, "title": "Cleanup", "body": "Moved to new adapter."}])
+        return original(path, params)
+
+    api.get_json = changes
+    request = req()
+    request.source.collection_mode = "snapshot"
+    cursor = SourceCursor(head=OLDER, inventory={
+        "main.py": "old-main", "old.py": "deleted", "untouched.py": "stable"})
+    result = GitHubPublicProvider(api).collect_source(request, cursor)
+    assert result.cursor.inventory["untouched.py"] == "stable"
+    assert result.cursor.head == SHA
+    deleted = next(e for e in result.evidence if e.source_relative_path == "old.py")
+    assert "Retire old adapter" in deleted.payload and "Moved to new adapter." in deleted.payload
+    assert len([p for p, _ in api.calls if "/git/blobs/" in p]) == 1
+    assert not any(params.get("recursive") for _, params in api.calls)
+
+
+def test_github_snapshot_uses_tree_when_compare_is_incomplete():
+    from tracefolio.contracts.evidence import SourceCursor
+
+    api = FakeGitHub()
+    original = api.get_json
+
+    def capped(path, params=None):
+        if "/compare/" in path:
+            return ApiResponse({"status": "ahead", "files": [
+                {"filename": f"file{i}.py", "status": "removed"} for i in range(300)]})
+        return original(path, params)
+
+    api.get_json = capped
+    request = req()
+    request.source.collection_mode = "snapshot"
+    older = SourceCursor(head=OLDER, inventory={"main.py": "blob-main-1"})
+    result = GitHubPublicProvider(api).collect_source(request, older)
+    assert result.cursor.head == SHA
+    assert result.evidence == []
+    assert any(params.get("recursive") for _, params in api.calls)
+
+
+def test_github_shared_pull_context_once_and_optional_failure():
+    api = FakeGitHub()
+    api.history_pages = [[{"sha": SHA}, {"sha": OLDER}]]
+    original = api.get_json
+
+    def pulls(path, params=None):
+        if path.endswith("/pulls"):
+            return ApiResponse([{"number": 42, "title": "Remove legacy path",
+                                 "body": "Superseded by pipeline. person@example.invalid"}])
+        return original(path, params)
+
+    api.get_json = pulls
+    result = GitHubPublicProvider(api).collect_source(req(), None)
+    text = "\n".join(record.payload for record in result.evidence)
+    assert text.count("PR #42") == 1 and text.count("Superseded by pipeline") == 1
+    assert "person@example.invalid" not in text
+    assert {r.revision for r in result.evidence} == {SHA, OLDER}
+
+    request = req()
+    request.limits.max_commits_per_run = 1
+    provider = GitHubPublicProvider(api)
+    first = provider.collect_source(request, None)
+    second = provider.collect_source(request, first.cursor)
+    assert second.cursor.head == SHA
+    assert sum("PR #42" in r.payload for r in first.evidence + second.evidence) == 1
+
+    def denied(path, params=None):
+        if path.endswith("/pulls"):
+            raise TracefolioError("github_not_found", exit_code=3)
+        return original(path, params)
+
+    api.get_json = denied
+    result = GitHubPublicProvider(api).collect_source(req(), None)
+    assert "pull_request_context_unavailable" in result.warnings
+    assert result.cursor.head == SHA and result.evidence
 
 
 def test_public_commit_message_diff_and_unknown_authorship():
@@ -441,6 +555,9 @@ def test_github_snapshot_permanent_binary_skip_advances_head_and_hits_fast_path(
                 return ApiResponse({"private": False, "default_branch": "main", "full_name": "example/demo"})
             if path == "/repos/example/demo/commits/main":
                 return ApiResponse({"sha": self.head})
+            if "/compare/" in path:
+                return ApiResponse({"status": "ahead", "files": [
+                    {"filename": "main.py", "status": "modified", "sha": self.main_blob}]})
             if path == f"/repos/example/demo/git/trees/{self.head}":
                 return ApiResponse({
                     "sha": self.head,

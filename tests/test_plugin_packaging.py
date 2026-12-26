@@ -68,6 +68,7 @@ def test_skills_frontmatter_progressive_disclosure_and_references():
         "portfolio-onboarding",
         "evidence-analysis",
         "snapshot-reading",
+        "check-updates",
         "authorship-audit",
         "resume-builder",
     }
@@ -86,6 +87,7 @@ def test_skills_frontmatter_progressive_disclosure_and_references():
         assert len(lines) < 500, f"{skill_md} exceeds 500-line progressive disclosure limit"
         assert body.strip()
 
+    assert (skills_dir / "evidence-analysis" / "references" / "commit-reading.md").is_file()
     assert (skills_dir / "evidence-analysis" / "references" / "measurement-rubric.md").is_file()
     assert (skills_dir / "evidence-analysis" / "references" / "proposal-schema.md").is_file()
     assert (skills_dir / "resume-builder" / "references" / "rendercv-spec.md").is_file()
@@ -102,6 +104,7 @@ def test_commands_rules_and_legacy_cli_removed():
         "setup.md",
         "connect.md",
         "sync.md",
+        "check-updates.md",
         "edit-evidence.md",
         "summary.md",
         "audit.md",

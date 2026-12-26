@@ -111,7 +111,7 @@ class SourceRequest:
         return self.source.collection_mode == "snapshot"
 
     def snapshot_path(self, path: str) -> bool:
-        return (self.snapshot_scope.allows(path)
+        return ((not self.full_snapshot or self.snapshot_scope.allows(path))
                 and path_allowed(path, self.source.include_paths, self.source.exclude_paths)
                 and sanitize_text(path, self.policy).text == path)
 
@@ -125,6 +125,7 @@ class ContextRequest:
 
 
 class SourceProvider(Protocol):
+    def check_updates(self, request: SourceRequest, cursor: SourceCursor) -> dict: ...
     def scan_paths(self, request: SourceRequest) -> list[str]: ...
     def collect_source(self, request: SourceRequest,
                        previous: SourceCursor | None) -> CollectionResult: ...

@@ -57,6 +57,18 @@ def _directory_mtime_bounds(root: str, paths) -> tuple[str | None, str | None, s
 
 
 class LocalDirectoryProvider:
+    def check_updates(self, req, cursor):
+        paths = self.scan_paths(req)
+        if not cursor.head:
+            return {"status": "initial", "file_count": len(paths)}
+        stats = {path: _safe_stat_pair(req.locator, path) for path in paths}
+        if any(pair is None for pair in stats.values()):
+            raise TracefolioError("unstable_observation", exit_code=3)
+        changed = sorted(p for p in stats.keys() | cursor.file_stats.keys()
+                         if stats.get(p) != cursor.file_stats.get(p))
+        return {"status": "changed" if changed else "unchanged", "method": "mtime_size",
+                "paths": changed[:200], "path_count": len(changed), "truncated": len(changed) > 200}
+
     def scan_paths(self, req: SourceRequest) -> list[str]:
         walked = []
         def walk_failed(_error):

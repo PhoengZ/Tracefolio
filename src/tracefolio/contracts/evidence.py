@@ -47,6 +47,7 @@ class SnapshotScope(StrictModel):
 
 
 class SourceCursor(Artifact):
+    seen_pulls: list[int] = Field(default_factory=list)
     snapshot_scope: SnapshotScope = Field(default_factory=SnapshotScope)
     collection_mode: Literal['commits', 'snapshot'] | None = None
     fingerprint: str = ""

@@ -80,6 +80,12 @@ def test_end_to_end_round1_confirm_and_round2_edit_evidence_and_work(tmp_path: P
     assert conn["status"] == "created"
     assert conn["kind"] == "local_directory"
 
+    scope = {"project_ids": ["rag-router"]}
+    saved = _call_tool(server, "portfolio_status", scope)
+    live = _call_tool(server, "portfolio_status", {**scope, "check_updates": True})
+    assert live["projects"][0]["sources"][0]["update"]["status"] == "initial"
+    assert _call_tool(server, "portfolio_status", scope) == saved
+
     scan = _call_tool(server, "evidence_collect", {"project_ids": ["rag-router"], "scan_only": True})
     assert list(scan["paths"].values()) == [["router.py"]]
     assert scan["next_offset"] is None
@@ -93,6 +99,10 @@ def test_end_to_end_round1_confirm_and_round2_edit_evidence_and_work(tmp_path: P
     })
     assert collected["projects"][0]["status"] == "complete"
     assert collected["projects"][0]["new_evidence"] == 1
+
+    live = _call_tool(server, "portfolio_status", {**scope, "check_updates": True})
+    assert live["projects"][0]["has_updates"] is False
+    assert live["projects"][0]["pending_evidence_count"] == 1
 
     pkt_resp = _call_tool(
         server,
