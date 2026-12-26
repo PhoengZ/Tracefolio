@@ -8,9 +8,15 @@ from pathlib import PurePosixPath
 from typing import Literal, Protocol
 
 from ..contracts.common import Coverage, SourceCoverage
-from ..contracts.evidence import CollectionResult, ContextResult, EvidenceRecord, SourceCursor
+from ..contracts.evidence import (
+    CollectionResult,
+    ContextResult,
+    EvidenceRecord,
+    SnapshotScope,
+    SourceCursor,
+)
 from ..contracts.routes import Limits, SourceRoute
-from ..privacy import PrivacyPolicy, _match, sanitize_text
+from ..privacy import PrivacyPolicy, _match, path_allowed, sanitize_text
 
 _CODE_SUFFIXES = frozenset({
     ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -98,6 +104,16 @@ class SourceRequest:
     owner_emails: frozenset[str] = field(default_factory=frozenset)
     owner_github_id: int | None = None
     owner_github_login: str | None = None
+    snapshot_scope: SnapshotScope = field(default_factory=SnapshotScope)
+
+    @property
+    def full_snapshot(self) -> bool:
+        return self.source.collection_mode == "snapshot"
+
+    def snapshot_path(self, path: str) -> bool:
+        return (self.snapshot_scope.allows(path)
+                and path_allowed(path, self.source.include_paths, self.source.exclude_paths)
+                and sanitize_text(path, self.policy).text == path)
 
 
 @dataclass(repr=False)
@@ -109,6 +125,7 @@ class ContextRequest:
 
 
 class SourceProvider(Protocol):
+    def scan_paths(self, request: SourceRequest) -> list[str]: ...
     def collect_source(self, request: SourceRequest,
                        previous: SourceCursor | None) -> CollectionResult: ...
     def read_context(self, request: ContextRequest) -> ContextResult: ...

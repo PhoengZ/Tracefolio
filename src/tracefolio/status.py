@@ -31,6 +31,7 @@ def inspect_project(store, route) -> dict:
             sources_summary.append({
                 'source_id': src_route.source_id,
                 'kind': src_route.kind,
+                'snapshot_scope': cursor.snapshot_scope.model_dump() if cursor else {},
                 'collection_mode': (
                     cursor.collection_mode if cursor and cursor.collection_mode
                     else src_route.collection_mode

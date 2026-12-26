@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tracefolio.collection import collect_projects
+from tracefolio.collection import collect_projects, scan_snapshot
 from tracefolio.contracts.knowledge import Claim, ProjectRecord, Provenance, WorkRecord
 from tracefolio.errors import TracefolioError
 from tracefolio.investigation import create_packet, extend_packet
@@ -24,6 +24,68 @@ def workspace(tmp_path, monkeypatch, route_payload):
     monkeypatch.setenv("TRACEFOLIO_DEMO_ROOT", str(source))
     monkeypatch.setenv("TRACEFOLIO_STATE_DIR", str(tmp_path / "state"))
     return load_config(path), source, path
+
+
+def test_snapshot_scan_and_scope_changes_do_not_read_excluded_content(workspace, monkeypatch):
+    from tracefolio.sources.local_directory import LocalDirectoryProvider
+
+    cfg, root, _ = workspace
+    for folder in ("lib", "src/lib", "src/cache", "library", ".gemini", ".venv"):
+        (root / folder).mkdir(parents=True)
+        (root / folder / "module.py").write_text("value = 1")
+    read = []
+    original = LocalDirectoryProvider._read
+
+    def observe(self, req, path, **kwargs):
+        read.append(path)
+        return original(self, req, path, **kwargs)
+
+    monkeypatch.setattr(LocalDirectoryProvider, "_read", observe)
+    scan = scan_snapshot(cfg, ["demo"])
+    assert scan["paths"]["code"] == [
+        "lib/module.py", "library/module.py", "one.py", "src/cache/module.py", "src/lib/module.py"
+    ]
+    assert not read
+    result = collect_projects(cfg, ["demo"], exclude_dirs={"code": ["lib/", "src/cache"]})
+    assert not result.partial
+    assert set(read) == {"one.py", "src/lib/module.py", "library/module.py"}
+    store = StateStore.open(cfg)
+    initial = store.read_state("demo")
+    (root / "lib" / "module.py").write_text("value = 2")
+    read.clear()
+    collect_projects(cfg, ["demo"])
+    assert "lib/module.py" not in read
+    assert store.read_state("demo").collection_revision == initial.collection_revision
+    collect_projects(cfg, ["demo"], include_dirs={"code": ["src"]},
+                     exclude_dirs={"code": ["src/cache"]})
+    narrowed = store.read_state("demo")
+    assert set(narrowed.sources["code"].cursor.inventory) == {"src/lib/module.py"}
+    assert narrowed.evidence_ids == initial.evidence_ids
+    assert all(store.read_evidence(ref).source_relative_path == "src/lib/module.py"
+               for ref in narrowed.pending_analysis)
+    collect_projects(cfg, ["demo"], exclude_dirs={"code": []})
+    assert len(store.read_state("demo").sources["code"].cursor.inventory) == 5
+
+
+@pytest.mark.parametrize("value", ["../other", "/root", "src/../other", "src/**", ".", ""])
+def test_unsafe_snapshot_scope_rejected_before_collection(workspace, value):
+    cfg, _, _ = workspace
+    with pytest.raises(TracefolioError):
+        collect_projects(cfg, ["demo"], exclude_dirs={"code": [value]})
+
+
+def test_snapshot_collects_full_selected_text_despite_small_batch_limits(workspace):
+    cfg, root, _ = workspace
+    (root / "large.py").write_text("x = 1\n" * 30000 + "last_line = True\n")
+    cfg.registry.limits.max_files_per_source = 1
+    cfg.registry.limits.max_total_source_bytes = 25
+    result = collect_projects(cfg, ["demo"], mode="snapshot")
+    assert not result.partial
+    store = StateStore.open(cfg)
+    ledger = store.read_state("demo")
+    assert len(ledger.sources["code"].cursor.inventory) == 2
+    assert any("last_line = True" in store.read_evidence(eid).payload
+               for eid in ledger.evidence_ids)
 
 
 def test_unchanged_collection_is_noop(workspace):
@@ -69,6 +131,115 @@ def test_target_work_does_not_consume_unrelated_pending(workspace):
     review = store.read_packet(create_packet(store, 'demo', work_id='work-a').packet_id)
     assert not review.pending_evidence_ids
     assert {e.source_relative_path for e in review.evidence} == {'one.py'}
+
+
+@pytest.fixture
+def git_workspace(workspace):
+    from test_local_sources import git
+
+    cfg, root, _ = workspace
+    cfg.registry.projects[0].sources[0].kind = "local_git"
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.name", "Synthetic Author")
+    git(root, "config", "user.email", "synthetic@example.invalid")
+    git(root, "add", "one.py")
+    git(root, "commit", "-qm", "initial")
+    return cfg, root, StateStore.open(cfg)
+
+
+@pytest.mark.parametrize(("initial", "alternate"), [("snapshot", "commits"), ("commits", "snapshot")])
+def test_switch_modes_at_same_head_keeps_review_and_pending(git_workspace, initial, alternate):
+    from tracefolio.state import effective_works
+
+    cfg, _, store = git_workspace
+    collect_projects(cfg, ["demo"], mode=initial)
+    seed_generation(store, reviewed=True)
+    state = store.read_state("demo")
+    head = state.sources["code"].cursor.head
+    for mode in (alternate, None, initial):
+        report = collect_projects(cfg, ["demo"], mode=mode).projects[0]
+        assert report["sources"][0]["head"] == head
+        assert report["new_evidence"] == report["revisited_evidence"] == 0
+        assert not report["invalidated_work_ids"]
+        assert not report["needs_analysis"]
+        state = store.read_state("demo")
+        assert effective_works(store.current("demo"), state)[0].review_status == "user_reviewed"
+
+
+@pytest.mark.parametrize(("initial", "alternate"), [("snapshot", "commits"), ("commits", "snapshot")])
+def test_switch_mode_only_processes_delta_since_completed_head(git_workspace, initial, alternate):
+    from test_local_sources import git
+
+    cfg, root, store = git_workspace
+    (root / "gone.py").write_text("old = 1")
+    git(root, "add", "gone.py")
+    git(root, "commit", "-qm", "add old file")
+    first = collect_projects(cfg, ["demo"], mode=initial)
+    assert not first.partial
+    pending = store.read_state("demo").pending_analysis
+    (root / "gone.py").unlink()
+    (root / "new.py").write_text("new = 2")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "replace file")
+    target = git(root, "rev-parse", "HEAD")
+    report = collect_projects(cfg, ["demo"], mode=alternate).projects[0]
+    assert report["status"] == "complete"
+    state = store.read_state("demo")
+    assert state.sources["code"].cursor.head == target
+    assert set(pending) <= set(state.pending_analysis)
+    delta = [store.read_evidence(eid) for eid in state.pending_analysis if eid not in pending]
+    assert {r.source_relative_path for r in delta} == {"new.py", "gone.py"}
+    assert report["new_evidence"] == 2
+    assert collect_projects(cfg, ["demo"], mode=initial).projects[0]["new_evidence"] == 0
+
+
+def test_changing_only_git_default_mode_preserves_checkpoint(git_workspace):
+    cfg, _, store = git_workspace
+    collect_projects(cfg, ["demo"], mode="commits")
+    seed_generation(store, reviewed=True)
+    route = cfg.registry.projects[0].sources[0]
+    route.collection_mode = "snapshot"
+    result = collect_projects(cfg, ["demo"]).projects[0]
+    assert result["sources"][0]["collection_mode"] == "snapshot"
+    assert not result["invalidated_work_ids"]
+    assert not result["needs_analysis"]
+
+
+def test_switch_during_incomplete_collection_uses_only_completed_head(git_workspace):
+    from test_local_sources import git
+
+    cfg, root, store = git_workspace
+    collect_projects(cfg, ["demo"], mode="snapshot")
+    base = store.read_state("demo").sources["code"].cursor.head
+    cfg.registry.limits.max_commits_per_run = 1
+    (root / "one.py").write_text("checkpoint = 2\n")
+    git(root, "add", "one.py")
+    git(root, "commit", "-qm", "oversized change")
+    (root / "one.py").write_text("checkpoint = 3\n")
+    git(root, "add", "one.py")
+    git(root, "commit", "-qm", "second change")
+    target = git(root, "rev-parse", "HEAD")
+    assert collect_projects(cfg, ["demo"], mode="commits").partial
+    partial = store.read_state("demo").sources["code"].cursor
+    assert partial.head == base and partial.pending == [target]
+    report = collect_projects(cfg, ["demo"], mode="snapshot").projects[0]
+    assert report["sources"][0]["head"] == target
+    assert report["new_evidence"] == 1
+    assert not collect_projects(cfg, ["demo"], mode="commits").partial
+
+
+def test_switch_preserves_scope_and_avoids_replaying_oversized_history(git_workspace):
+    cfg, root, store = git_workspace
+    (root / "external").mkdir()
+    (root / "external" / "generated.py").write_text("downloaded = 1")
+    collect_projects(cfg, ["demo"], mode="snapshot", exclude_dirs={"code": ["external"]})
+    cfg.registry.limits.max_diff_bytes_per_commit = 1
+    for mode in ("commits", "snapshot"):
+        report = collect_projects(cfg, ["demo"], mode=mode).projects[0]
+        assert report["status"] == "complete"
+        assert report["sources"][0]["pending_count"] == 0
+        assert store.read_state("demo").sources["code"].cursor.snapshot_scope.exclude_dirs == [
+            "external"]
 
 
 def test_snapshot_override_continues_in_persisted_mode(workspace):
@@ -209,7 +380,7 @@ def test_shared_work_across_sources_has_one_identity(workspace):
     assert packet.configured_work_ids == ["shared"]
 
 
-def seed_generation(store, project_id="demo"):
+def seed_generation(store, project_id="demo", *, reviewed=False):
     state = store.read_state(project_id)
     ev = state.evidence_ids[0]
     work = WorkRecord(
@@ -219,6 +390,8 @@ def seed_generation(store, project_id="demo"):
         provenance=Provenance(source_ids=["code"], evidence_refs=[ev]),
         analysis_status="ready",
     )
+    if reviewed:
+        work.review_status = "user_reviewed"
     project = ProjectRecord(project_id=project_id, record_revision=1, title="Demo",
                             summary="Checkpoint work.", source_ids=["code"],
                             work_ids=["work-a"], evidence_ids=[ev],

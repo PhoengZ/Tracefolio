@@ -240,22 +240,28 @@ def test_snapshot_stops_reading_when_raw_byte_budget_is_spent(tmp_path, monkeypa
     assert sum(calls) <= 25
 
 
-def test_git_raw_blob_reads_respect_total_budget(repo, monkeypatch):
-    import tracefolio.sources.local_git as module
-    commit(repo, "checkpoint = 10\n")
-    original = module.git
-    consumed = []
+def test_git_collects_large_blob_message_and_diff_and_resumes(repo):
+    from tracefolio.contracts.evidence import SourceCursor
 
-    def tracked(req, *args, **kwargs):
-        result = original(req, *args, **kwargs)
-        if args[:2] == ("cat-file", "blob") and result:
-            consumed.append(len(result))
-        return result
-
-    monkeypatch.setattr(module, "git", tracked)
-    result = LocalGitProvider().collect_source(request(repo, max_total_source_bytes=10), None)
-    assert result.coverage.state == "partial"
-    assert sum(consumed) <= 10
+    base = git(repo, "rev-parse", "HEAD")
+    message = repo / "message.txt"
+    message.write_text("big change\n\n" + "long message " * 11000 + "message-end\n")
+    (repo / "main.py").write_text("value = '" + "x" * 540000 + "'\nlast_line = 1\n")
+    git(repo, "add", "main.py")
+    git(repo, "commit", "-qF", "message.txt")
+    sha = git(repo, "rev-parse", "HEAD")
+    source = request(repo, max_total_source_bytes=10)
+    provider = LocalGitProvider()
+    # A prior release parked the oversized commit in the retry queue.
+    result = provider.collect_source(source, SourceCursor(head=base, target=sha, pending=[sha]))
+    assert result.coverage.state == "complete"
+    assert result.cursor.head == sha and not result.cursor.pending
+    assert len(result.evidence) == 1
+    payload = result.evidence[0].payload
+    assert "message-end" in payload and "+last_line = 1" in payload
+    assert "x" * 540000 in payload
+    again = provider.collect_source(source, result.cursor)
+    assert again.fast_path and not again.evidence and not again.invalidated_paths
 
 
 def test_git_rename_and_multi_file_commit_deduplicate_message_and_filter_noise(repo):
@@ -294,7 +300,13 @@ def test_git_snapshot_mode_reads_net_head_and_updates_incrementally(repo):
         policy=PrivacyPolicy((str(repo),)),
         owner_emails=frozenset({"synthetic@example.invalid"}),
     )
+    (repo / "external").mkdir()
+    commit(repo, "downloaded = True", "add dependency", "external/third_party.py")
+    snap_req.snapshot_scope.exclude_dirs = ["external"]
+    snap_req.limits.max_files_per_source = 1
+    snap_req.limits.max_total_source_bytes = 10
     provider = LocalGitProvider()
+    assert provider.scan_paths(snap_req) == ["large.py", "main.py"]
     first = provider.collect_source(snap_req, None)
     assert first.coverage.state == "complete"
     by_path = {e.source_relative_path: e for e in first.evidence}
@@ -303,8 +315,8 @@ def test_git_snapshot_mode_reads_net_head_and_updates_incrementally(repo):
     assert "class ActiveService" in by_path["main.py"].payload
     assert by_path["main.py"].origin == "snapshot"
     assert by_path["main.py"].attribution == "self"
-    assert by_path["large.py"].completeness == "partial"
-    assert "[semantic_outline]" in by_path["large.py"].payload
+    assert by_path["large.py"].completeness == "complete"
+    assert "Z" * 400 in by_path["large.py"].payload
 
     # Unchanged second run is a noop
     second = provider.collect_source(snap_req, first.cursor)

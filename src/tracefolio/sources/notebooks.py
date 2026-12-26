@@ -37,9 +37,9 @@ def normalize_notebook(raw_json: str) -> NotebookSource:
         raise TracefolioError("invalid_notebook", exit_code=3) from None
 
 
-def normalize_text(raw: bytes, path: str, limits) -> tuple[str, dict]:
+def normalize_text(raw: bytes, path: str, limits, *, full_content=False) -> tuple[str, dict]:
     if is_pdf(path):
-        return normalize_pdf(raw, limits)
+        return normalize_pdf(raw, limits, full_content=full_content)
     is_notebook = path.lower().endswith(".ipynb")
     maximum = limits.max_notebook_bytes if is_notebook else limits.max_text_file_bytes
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")) and not raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
@@ -47,7 +47,7 @@ def normalize_text(raw: bytes, path: str, limits) -> tuple[str, dict]:
             raw = raw.decode("utf-16").encode("utf-8")
         except UnicodeDecodeError:
             pass
-    if len(raw) > maximum or b"\0" in raw:
+    if (not full_content and len(raw) > maximum) or b"\0" in raw:
         raise TracefolioError("content_budget_or_binary", exit_code=3)
     try:
         text = raw.decode("utf-8-sig")
@@ -58,7 +58,7 @@ def normalize_text(raw: bytes, path: str, limits) -> tuple[str, dict]:
         source = normalize_notebook(text)
         text = source.text
         metadata = {"normalization": "notebook-source-v1", "cells": source.cells}
-    if len(text.encode()) > limits.max_text_file_bytes:
+    if not full_content and len(text.encode()) > limits.max_text_file_bytes:
         raise TracefolioError("normalized_text_budget", exit_code=3)
     return text, metadata
 

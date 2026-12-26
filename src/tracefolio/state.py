@@ -175,7 +175,7 @@ class StateStore:
 
     def _read_json(self, path, max_bytes=33554432):
         try:
-            if path.stat().st_size > max_bytes:
+            if max_bytes is not None and path.stat().st_size > max_bytes:
                 raise TracefolioError("state_read_budget", exit_code=4)
             return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -253,13 +253,16 @@ class StateStore:
             raise TracefolioError("evidence_integrity")
         path = self._path("evidence", logical_id(record.evidence_id) + ".json")
         if path.exists():
-            if self._read_json(path) != data and self.read_evidence(record.evidence_id) != record:
+            if (self._read_json(path, max_bytes=None) != data
+                    and self.read_evidence(record.evidence_id) != record):
                 raise TracefolioError("evidence_collision", exit_code=4)
             return
         self._atomic_json(path, data)
 
     def read_evidence(self, evidence_id):
-        data = self._read_json(self._path("evidence", logical_id(evidence_id) + ".json"))
+        # Evidence can include a complete Git diff. Its content digest is verified below.
+        path = self._path("evidence", logical_id(evidence_id) + ".json")
+        data = self._read_json(path, max_bytes=None)
         try:
             record = EvidenceRecord.model_validate(data)
         except ValidationError:

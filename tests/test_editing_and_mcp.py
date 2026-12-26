@@ -80,8 +80,17 @@ def test_end_to_end_round1_confirm_and_round2_edit_evidence_and_work(tmp_path: P
     assert conn["status"] == "created"
     assert conn["kind"] == "local_directory"
 
+    scan = _call_tool(server, "evidence_collect", {"project_ids": ["rag-router"], "scan_only": True})
+    assert list(scan["paths"].values()) == [["router.py"]]
+    assert scan["next_offset"] is None
+    source_id = next(iter(scan["paths"]))
+    (src_dir / "generated").mkdir()
+    (src_dir / "generated" / "copy.py").write_text("generated = True")
+
     # 2. Collect evidence & create packet
-    collected = _call_tool(server, "evidence_collect", {"project_ids": ["rag-router"]})
+    collected = _call_tool(server, "evidence_collect", {
+        "project_ids": ["rag-router"], "exclude_dirs": {source_id: ["generated"]},
+    })
     assert collected["projects"][0]["status"] == "complete"
     assert collected["projects"][0]["new_evidence"] == 1
 
