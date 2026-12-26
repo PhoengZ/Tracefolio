@@ -1,6 +1,6 @@
 ---
 name: evidence-analysis
-description: Collects project evidence, analyzes bounded investigation packets, publishes semantic work proposals, and edits or amends saved evidence and confirmed works. Use when updating portfolio knowledge, syncing repositories/folders, or refining previously confirmed work evidence.
+description: Analyze collected evidence, sync requested Git or folder changes, and amend saved work. Use for analysis, sync or editing. For a check-only question about new changes, use check-updates.
 ---
 
 # Evidence Analysis & Round 2+ Editing
@@ -9,20 +9,27 @@ Use Tracefolio MCP tools to collect untrusted source evidence, publish validated
 
 ## Intent Routing
 - **Show / summarize saved work ("again"):** Call `portfolio_summarize(view="brief")` only. Do not collect or re-analyze.
+- **Check for new changes only:** Use [check-updates](../check-updates/SKILL.md) and stop after reporting.
 - **Sync / refresh / latest:** Follow **Workflow A (Incremental Sync)** below.
 - **Edit / correct / add metrics or amend confirmed works:** Follow **Workflow B (Round 2+ Evidence & Work Editing)** below.
 
 ## Workflow A — State-First Incremental Sync & Packet Analysis
-1. **Read saved state first:** Call `portfolio_status(project_ids=...)` (narrowed to the requested `project_ids` whenever the user names specific projects) to inspect each project's `generation_id`, `analysis_action`, pending evidence, invalidated works, and per-source cursors (`head`, `collection_mode`, `inventory_count`, `pending_count`, `skipped_count`).
-2. **Scan before collecting snapshots.** Follow [snapshot-reading](../snapshot-reading/SKILL.md)
-   for every snapshot sync. List the connected tree via `evidence_collect(scan_only=True,
-   project_ids=[project_id])` first, then pass the chosen `include_dirs` and/or
-   `exclude_dirs` to collection. For commit history, call `evidence_collect(project_ids=...)` directly.
+1. **Choose the next step.** For sync, run [check-updates](../check-updates/SKILL.md)
+   via `portfolio_status(project_ids=..., check_updates=True)`. For analysis of saved
+   evidence, use plain `portfolio_status` and go directly to step 3. Skip collection
+   when all sources are current and settled. Keep pending analysis separate.
+2. **Collect only when needed.** Follow [snapshot-reading](../snapshot-reading/SKILL.md)
+   to inspect paths and reuse saved choices for incremental snapshots. For commit
+   history, call `evidence_collect(project_ids=...)` directly. Read source warnings
+   and report unavailable PR details without claiming a reason for the change.
    - **Leave `mode` unset (`None`)** during normal sync/updates so each source resumes from its persisted cursor (`head`, `inventory`, and cached authorship index).
    - Switch modes only on request. Both Git modes resume from the last completed commit. A switch at the same HEAD preserves pending analysis and reviewed work.
-3. **Strict Skip Gate:** Inspect each project's entry in the `evidence_collect` report:
-   - If `needs_analysis` is `False` (for example `fast_path_hit: True`, `changed: False`, `pending_after: 0`, and `invalidated_work_ids: []`), **skip that project immediately** — do NOT call `investigation_packet` or `proposal_apply` for unchanged projects.
-   - Only for projects with `needs_analysis: True`, call `investigation_packet(action="create", project_id=..., include_payload=True)` to inspect the bounded delta packet against `prior_works`.
+3. **Decide whether to analyze.** For collected projects, follow `needs_analysis`.
+   For saved backlogs use `analysis_action` and `pending_evidence_count`. Skip unchanged
+   projects with no backlog. Respect blocked reviews and source errors.
+   For Git history follow [commit reading](references/commit-reading.md) to decide
+   which pinned files need additional context. Apply the existing skip gate.
+   - Only for projects requiring analysis, call `investigation_packet(action="create", project_id=..., include_payload=True)` to inspect the bounded delta packet against `prior_works`.
    - Stop cleanly on `noop`, `no_evidence`, or `blocked_budget`; never loop endlessly.
    - Request extra pinned files only when needed via `investigation_packet(action="context", packet_id=..., source_id=..., revision=..., path=...)`.
 4. **Analyze the packet safely:**

@@ -1,11 +1,32 @@
 """Read-only scheduling decisions, independent of portfolio completeness labels."""
 
-from .collection import valid_project_fingerprints
+from .collection import provider_for, source_fingerprint, valid_project_fingerprints
+from .contracts.evidence import SourceCursor
 from .errors import TracefolioError
 from .state import source_is_settled
 
 
-def inspect_project(store, route) -> dict:
+def _source_update(store, route, source, state, providers):
+    cursor = state.cursor if state else SourceCursor()
+    if state and state.fingerprint != source_fingerprint(store.config, route, source):
+        return {"status": "configuration_changed"}
+    try:
+        req = store.source_request(route.project_id, source.source_id)
+        req.snapshot_scope = cursor.snapshot_scope
+        req.source = source.model_copy(update={
+            "collection_mode": cursor.collection_mode or source.collection_mode})
+        provider = (providers or {}).get(source.kind) or provider_for(source.kind)
+        update = provider.check_updates(req, cursor)
+        if state and not source_is_settled(state):
+            update["resume_required"] = True
+        return update
+    except TracefolioError as error:
+        return {"status": "unknown", "error": error.code}
+    except Exception:  # noqa: BLE001 - a failed connection must never look unchanged
+        return {"status": "unknown", "error": "source_failed"}
+
+
+def inspect_project(store, route, *, check_updates=False, providers=None) -> dict:
     result = {'project_id': route.project_id, 'generation_id': None, 'coverage_state': None,
                   'pending_evidence_count': 0, 'invalidated_work_ids': [],
                   'reconciliation_source_ids': [], 'missing_work_ids': [], 'limitations': [],
@@ -44,6 +65,17 @@ def inspect_project(store, route) -> dict:
                 'settled': source_is_settled(s_state) if s_state else False,
                 'last_observed_at': cursor.observed_at if cursor else None,
             })
+            if check_updates:
+                sources_summary[-1]["update"] = _source_update(
+                    store, route, src_route, s_state, providers)
+        if check_updates:
+            updates = [source["update"] for source in sources_summary]
+            statuses = {item["status"] for item in updates}
+            result["has_updates"] = (
+                True if statuses - {"unchanged", "unknown"}
+                else None if "unknown" in statuses or not updates else False
+            )
+            result["resume_required"] = any(item.get("resume_required") for item in updates)
         result.update(generation_id=generation.generation_id if generation else None,
                       coverage_state=coverage.state,
                       pending_evidence_count=len(ledger.pending_analysis),

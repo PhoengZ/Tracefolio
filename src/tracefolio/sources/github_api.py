@@ -9,7 +9,6 @@ Replaces host `gh api` CLI subprocess calls with pure Python HTTP requests:
 from __future__ import annotations
 
 import base64
-import difflib
 import json
 import time
 import urllib.error
@@ -34,7 +33,8 @@ from .base import (
     evidence,
     is_permanent_content_error,
 )
-from .notebooks import filter_changed_cells, normalize_text
+from .changes import FileChange, collect_deltas
+from .notebooks import normalize_text
 
 
 @dataclass
@@ -309,17 +309,17 @@ class GitHubApiProvider:
         ref = req.source.ref
         if ref in {None, "default"}:
             ref = repo["default_branch"]
-        return prefix, repo, quote(ref, safe="")
+        return prefix, repo, ref
 
     def _snapshot_head(self, req):
         prefix, repo, ref = self._snapshot_ref(req)
-        commit_data = self._get(req, prefix + "/commits/" + ref).data
+        commit_data = self._get(req, prefix + "/commits/" + quote(ref, safe="")).data
         current = commit_data["sha"]
         return prefix, repo, commit_data, current
 
     def _snapshot_tree(self, req, prefix, target):
         limitations = []
-        tree_data = self._get(req, prefix + "/git/trees/" + target, {"recursive": "1"}).data
+        tree_data = self._get(req, prefix + "/git/trees/" + quote(target, safe=""), {"recursive": "1"}).data
         if not isinstance(tree_data, dict) or not isinstance(tree_data.get("tree"), list):
             raise TracefolioError("github_invalid_json", exit_code=3)
         if tree_data.get("truncated"):
@@ -337,6 +337,82 @@ class GitHubApiProvider:
             if node.get("type") == "blob" and isinstance(node.get("sha"), str):
                 tree_blobs[path] = node["sha"]
         return tree_blobs, limitations
+
+    def _compare_paths(self, req, prefix, base, target):
+        # Compare exposes at most 300 files on its first page. Fall back to
+        # metadata trees whenever a missing entry could look like a deletion.
+        response = self._get(req, prefix + f"/compare/{base}...{target}",
+                             {"page": "1", "per_page": "1"})
+        return response.data
+
+    def check_updates(self, req, cursor):
+        prefix, _, ref = self._snapshot_ref(req)
+        response = self._get(req, prefix + "/commits", {"sha": ref, "per_page": "1"})
+        current = response.data[0]["sha"]
+        if not cursor.head:
+            return {"status": "initial", "current_head": current}
+        if current == cursor.head:
+            return {"status": "unchanged", "current_head": current, "commit_count": 0,
+                    "paths": [], "path_count": 0}
+        data = self._compare_paths(req, prefix, cursor.head, current)
+        if data.get("status") != "ahead":
+            return {"status": "diverged", "current_head": current}
+        files = data.get("files", [])
+        names = {item[key] for item in files for key in ("filename", "previous_filename")
+                 if item.get(key) and req.snapshot_path(item[key])}
+        incomplete = "files" not in data or len(files) >= 300
+        return {"status": "changed", "current_head": current,
+                "commit_count": data.get("total_commits"), "paths": sorted(names)[:200],
+                "path_count": None if incomplete else len(names),
+                "truncated": incomplete or len(names) > 200}
+
+    def _incremental_tree(self, req, prefix, previous, target):
+        if (not previous.head or previous.target or not previous.inventory
+                or previous.snapshot_scope != req.snapshot_scope):
+            return self._snapshot_tree(req, prefix, target)
+        try:
+            data = self._compare_paths(req, prefix, previous.head, target)
+        except TracefolioError as error:
+            if error.code != "github_not_found":
+                raise
+            return self._snapshot_tree(req, prefix, target)
+        files = data.get("files")
+        if data.get("status") != "ahead" or not isinstance(files, list) or len(files) >= 300:
+            return self._snapshot_tree(req, prefix, target)
+        blobs, limitations = dict(previous.inventory), []
+        # Compare does not provide the file mode. Walk the changed directories
+        # only, caching each pinned tree so symlinks cannot turn into content.
+        trees = {}
+        for item in files:
+            path = item["filename"]
+            old_path = item.get("previous_filename")
+            if item.get("status") == "renamed" and old_path and req.snapshot_path(old_path):
+                blobs.pop(old_path, None)
+            if not req.snapshot_path(path):
+                continue
+            if item["status"] == "removed":
+                blobs.pop(path, None)
+                continue
+            tree = target
+            entry = {}
+            for part in path.split("/"):
+                if tree not in trees:
+                    data = self._get(req, prefix + "/git/trees/" + tree).data
+                    if data.get("truncated") or not isinstance(data.get("tree"), list):
+                        return self._snapshot_tree(req, prefix, target)
+                    trees[tree] = {node["path"]: node for node in data["tree"]}
+                entry = trees[tree].get(part)
+                if not entry:
+                    return self._snapshot_tree(req, prefix, target)
+                tree = entry["sha"]
+            if entry.get("mode") == "120000":
+                limitations.append("symlink_not_followed")
+                blobs.pop(path, None)
+            elif entry.get("type") == "blob":
+                blobs[path] = tree
+            else:
+                return self._snapshot_tree(req, prefix, target)
+        return blobs, limitations
 
     def scan_paths(self, req: SourceRequest) -> list[str]:
         prefix, _, current = self._snapshot_ref(req)
@@ -366,7 +442,7 @@ class GitHubApiProvider:
             )
         target = previous.target if (previous.target and previous.pending) else current
         records, invalidated = [], []
-        tree_blobs, limitations = self._snapshot_tree(req, prefix, target)
+        tree_blobs, limitations = self._incremental_tree(req, prefix, previous, target)
 
         baseline = dict(previous.baseline if (previous.target == target and previous.pending)
                         else previous.inventory)
@@ -388,15 +464,14 @@ class GitHubApiProvider:
                 if p in tree_blobs and baseline.get(p) == tree_blobs[p]
             }
 
-        selected = names
-        if selected and (req.owner_emails or req.owner_github_id is not None):
+        if names and (req.owner_emails or req.owner_github_id is not None):
             path_attributions, authorship_mode = update_github_public_paths_incremental(
                 self,
                 req,
                 previous.authorship_head,
                 target,
                 tree_paths=sorted(tree_blobs),
-                selected_paths=selected,
+                selected_paths=names,
                 previous_mode=previous.authorship_mode,
                 previous_attributions=previous.path_attributions,
                 prefix=prefix,
@@ -410,7 +485,7 @@ class GitHubApiProvider:
             authorship_head = previous.authorship_head
 
         retry = []
-        for idx, path in enumerate(selected):
+        for idx, path in enumerate(names):
             blob_sha = tree_blobs[path]
             try:
                 text, metadata = self._blob(req, prefix, blob_sha, path)
@@ -431,16 +506,28 @@ class GitHubApiProvider:
                 retry.append(path)
                 if error.code in {"github_rate_limited", "github_unavailable",
                                   "github_response_budget"}:
-                    retry.extend(selected[idx + 1:])
+                    retry.extend(names[idx + 1:])
                     break
 
+        warnings, seen_deletions = [], set()
         pending = retry
         if not pending:
             for deleted_path in sorted(baseline.keys() - tree_blobs.keys()):
                 if deleted_path in previous.skipped:
                     continue
-                records.append(evidence(req, "deleted-" + baseline[deleted_path], deleted_path,
-                                        "File deleted from source snapshot.", origin="snapshot"))
+                message = "File deleted from source snapshot."
+                try:
+                    history = self._get(req, prefix + "/commits", {
+                        "sha": target, "path": deleted_path, "per_page": "1"}).data
+                    if history:
+                        last = history[0]
+                        message += f"\nLast path commit {last['sha']}: {last['commit']['message']}"
+                        context = self._pull_context(req, prefix, last["sha"], seen_deletions, warnings)
+                        if context:
+                            message += "\n" + context
+                except (TracefolioError, KeyError, TypeError):
+                    warnings.append("deletion_context_unavailable")
+                records.append(evidence(req, target, deleted_path, message, origin="snapshot"))
                 invalidated.append(deleted_path)
         else:
             limitations.append("pending_files")
@@ -465,9 +552,36 @@ class GitHubApiProvider:
             activity_source=activity_src,
         )
         return CollectionResult(
+            warnings=sorted(set(warnings)),
             cursor=cursor, evidence=records, coverage=coverage(req, target, complete, limitations),
             invalidated_paths=sorted(set(invalidated)), changed=bool(records),
         )
+
+    def _pull_context(self, req, prefix, sha, seen, warnings):
+        """PR text is optional context. Availability never determines authorship or progress."""
+        messages = []
+        try:
+            page = 1
+            while True:
+                response = self._get(req, prefix + f"/commits/{sha}/pulls",
+                                     {"per_page": "100", "page": str(page)})
+                if not isinstance(response.data, list):
+                    warnings.append("pull_request_context_unavailable")
+                    break
+                for pr in response.data:
+                    if not isinstance(pr, dict):
+                        continue
+                    number = pr.get("number")
+                    if not isinstance(number, int) or number in seen:
+                        continue
+                    seen.add(number)
+                    messages.append(f"PR #{number}: {pr.get('title') or ''}\n{pr.get('body') or ''}")
+                if 'rel="next"' not in response.headers.get("link", ""):
+                    break
+                page += 1
+        except TracefolioError:
+            warnings.append("pull_request_context_unavailable")
+        return "\n".join(messages)
 
     def collect_source(self, req: SourceRequest, previous: SourceCursor | None) -> CollectionResult:
         if req.source.collection_mode == "snapshot":
@@ -537,9 +651,11 @@ class GitHubApiProvider:
                         remaining.reverse()
             except TracefolioError as error:
                 limitations.append(error.code)
+        seen_pulls = set(previous.seen_pulls) if previous.target else set()
         if listed:
             queue = remaining[:req.limits.max_commits_per_run]
             retry = []
+            changes = []
             for queue_index, sha in enumerate(queue):
                 try:
                     detail = self._get(req, prefix + "/commits/" + sha,
@@ -570,8 +686,6 @@ class GitHubApiProvider:
                         github_author_id=gh_author_id,
                         owner_github_id=req.owner_github_id,
                     )
-                    ok = True
-                    stop = False
                     first_in_commit = True
                     full_msg = message.strip()
                     subject = full_msg.splitlines()[0] if full_msg else ""
@@ -580,54 +694,23 @@ class GitHubApiProvider:
                         if not path_allowed(path, req.source.include_paths,
                                             req.source.exclude_paths):
                             continue
-                        invalidated.append(path)
-                        try:
-                            metadata = {}
-                            previous_path = item.get("previous_filename", path)
-                            if previous_path != path:
-                                invalidated.append(previous_path)
-                            if not path_allowed(previous_path, req.source.include_paths,
-                                                req.source.exclude_paths):
-                                raise TracefolioError("rename_source_out_of_scope", exit_code=3)
-                            patch = item.get("patch")
-                            if item.get("status") == "renamed" and item.get("changes") == 0:
-                                patch = ""
-                            # GitHub can omit the patch for a large text change. Fetch the
-                            # pinned sides of the change through the same scoped content reader.
-                            if path.endswith(".ipynb") or patch is None:
-                                before, before_meta = "", {}
-                                if parents and item["status"] != "added":
-                                    before, before_meta = self._text(req, prefix, parents[0]["sha"],
-                                                                     previous_path)
-                                after = ""
-                                if item["status"] != "removed":
-                                    after, metadata = self._text(req, prefix, sha, path)
-                                metadata = filter_changed_cells(before_meta, metadata)
-                                patch = "".join(difflib.unified_diff(
-                                    before.splitlines(True), after.splitlines(True),
-                                    fromfile="before", tofile="after", n=1))
-                            label = "merge_context" if len(parents) > 1 else "commit"
-                            msg_text = full_msg if first_in_commit else subject
-                            first_in_commit = False
-                            status_desc = (f"{item['status']} {previous_path} -> {path}"
-                                           if previous_path != path else item["status"])
-                            records.append(evidence(
-                                req, sha, path, f"{label}: {msg_text}\nchange: {status_desc}\n{patch}",
-                                origin="git_commit", attribution=attribution, **metadata))
-                        except TracefolioError as error:
-                            limitations.append(error.code)
-                            if getattr(error, "retry_after", None) is not None:
-                                limitations.append(f"retry_after_seconds:{error.retry_after}")
-                            ok = False
-                            if error.code in {"github_rate_limited", "github_unavailable",
-                                              "github_response_budget"}:
-                                stop = True
-                                break
-                    if not ok:
-                        retry.append(sha)
-                    if stop:
-                        retry.extend(queue[queue_index + 1:])
-                        break
+                        previous_path = item.get("previous_filename", path)
+                        if not path_allowed(previous_path, req.source.include_paths,
+                                            req.source.exclude_paths):
+                            raise TracefolioError("rename_source_out_of_scope", exit_code=3)
+                        patch = item.get("patch")
+                        if item.get("status") == "renamed" and item.get("changes") == 0:
+                            patch = ""
+                        label = "merge_context" if len(parents) > 1 else "commit"
+                        msg_text = full_msg if first_in_commit else subject
+                        if first_in_commit:
+                            context = self._pull_context(req, prefix, sha, seen_pulls, warnings)
+                            if context:
+                                msg_text += "\n" + context
+                        first_in_commit = False
+                        changes.append(FileChange(
+                            sha, parents[0]["sha"] if parents else None, path, previous_path,
+                            item["status"], f"{label}: {msg_text}", attribution, patch))
                 except TracefolioError as error:
                     limitations.append(error.code)
                     retry.append(sha)
@@ -635,6 +718,10 @@ class GitHubApiProvider:
                         limitations.append(f"retry_after_seconds:{error.retry_after}")
                     retry.extend(queue[queue_index + 1:])
                     break
+            records, invalidated, failed = collect_deltas(
+                req, changes, lambda revision, path: self._text(req, prefix, revision, path),
+                limitations)
+            retry = [sha for sha in queue if sha in failed or sha in retry]
             remaining = retry + remaining[len(queue):]
         if remaining or not listed:
             limitations.append("pending_commits")
@@ -647,6 +734,7 @@ class GitHubApiProvider:
             repo, head_commit, bounds_prev, observed_dates
         )
         cursor = SourceCursor(
+            seen_pulls=[] if range_complete else sorted(seen_pulls),
             head=target if range_complete else previous.head,
             target=None if range_complete else target,
             pending=remaining, page=page, listed_complete=listed, base_head=base,

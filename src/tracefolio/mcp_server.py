@@ -293,14 +293,21 @@ def create_server(
             return _safe_error(exc)
 
     @server.tool()
-    def portfolio_status(project_ids: list[str] | None = None) -> dict[str, Any]:
-        """Inspect read-only project state, per-source cursors (head, mode, inventory, skipped), pending evidence, invalidated works, and scheduling status."""
+    def portfolio_status(project_ids: list[str] | None = None,
+                         check_updates: bool = False) -> dict[str, Any]:
+        """Read saved cursors and analysis backlog. Set check_updates=True to compare connected
+        sources without collecting evidence, moving HEAD or changing reviews. Each source update
+        reports initial, changed, unchanged, diverged, configuration_changed or unknown.
+        Project has_updates can be null on failure. Folder checks compare paths, mtimes and sizes.
+        """
         try:
             ws = _ws(read_only=True)
             config = ws.resolve_config(project_ids=project_ids, require_local_dirs=False)
             selected = _select_registry(config.registry, project_ids)
             store = StateStore.open(config, read_only=True)
-            statuses = [inspect_project(store, route) for route in selected.projects]
+            providers = _providers() if check_updates else None
+            statuses = [inspect_project(store, route, check_updates=check_updates, providers=providers)
+                        for route in selected.projects]
             return {"projects": statuses}
         except Exception as exc:  # noqa: BLE001
             return _safe_error(exc)

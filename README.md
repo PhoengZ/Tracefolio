@@ -74,6 +74,7 @@ Tracefolio ships with a built-in public **GitHub OAuth Device Flow** app (RFC 86
 |---|---|---|
 | `/tracefolio:setup` | *"Set up Tracefolio and connect my GitHub"* | Runs GitHub OAuth Device Flow (public-first; private opt-in), discovers repos, and links initial folders |
 | `/tracefolio:connect` | *"Connect `D:/projects/rag-router` as project `rag-router`"* | Links a local directory or GitHub repo into `~/.tracefolio/workspace.json` |
+| `/tracefolio:check-updates` | *"Anything new since the last sync?"* | Check connected sources without changing saved work |
 | `/tracefolio:sync` | *"Sync my projects and analyze new changes"* | Incrementally collects evidence, inspects packets, and publishes `unreviewed` work proposals |
 | `/tracefolio:edit-evidence` | *"Update rag-router with our 390ms p95 production benchmark"* | Adds/updates/retracts `measurement` or `user_note` evidence and amends confirmed works in a new immutable generation |
 | `/tracefolio:summary` | *"Show my saved portfolio"* | Read-only brief summary (never triggers collection or reanalysis) |
@@ -95,7 +96,24 @@ All personal state stays **outside** this plugin repository under `~/.tracefolio
 - GitHub OAuth tokens are stored exclusively in the **OS Keyring** and never printed to stdout, stderr, state JSON, or LLM context.
 - Optional offline review workbench: open [tools/work-feedback.html](tools/work-feedback.html) directly in a local browser (zero network calls) to inspect exported portfolio JSON visually.
 
+## Check for updates
+
+Ask "Anything new since the last sync?" or run `/tracefolio:check-updates`.
+The [check-updates skill](skills/check-updates/SKILL.md) uses
+`portfolio_status(project_ids=["demo"], check_updates=True)`. The default status
+call reads saved state only. The live check leaves saved checkpoints, evidence,
+pending work and review decisions intact. Git uses the connected ref, folders
+compare relative paths, modification times and sizes. Connection failures are
+reported as unknown. An unchanged repo may still have saved evidence awaiting
+analysis.
+
 ## Git commit collection
+
+The [commit reading guide](skills/evidence-analysis/references/commit-reading.md)
+explains how the agent uses messages, associated GitHub PR context and a single
+net diff per text path per batch. Each commit retains its SHA. The agent can
+request pinned content for selected files. Local Git stays offline and uses
+the recorded commit messages. Notebook comparisons preserve parent cell lineage.
 
 In `commits` mode, local Git and GitHub collect changes regardless of file,
 message, diff or cumulative source size. Existing byte-limit settings in older

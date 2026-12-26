@@ -11,10 +11,14 @@ request use only `portfolio_status`. Neither request starts a scan.
 
 ## Inspect the tree before collecting content
 
-1. Call `portfolio_status(project_ids=["demo"])` for the requested project. Read
-   each source's `source_id`, saved `collection_mode` and `snapshot_scope`. Respect
-   user-selected scopes. Keep normal sync in the remembered mode. Use this
-   workflow for snapshot sources or an explicit switch to snapshot.
+1. Reuse the result from [check-updates](../check-updates/SKILL.md). For a first
+   sync, a scope change or a requested rescan, inspect the tree in step 2. For
+   an incremental sync, first inspect `sources[].update.paths` and the saved
+   `snapshot_scope`. If the selection still fits, omit both directory maps to
+   resume immediately. Inspect the full listing when the preview was truncated,
+   directory boundaries are uncertain or the user asks to reconsider exclusions.
+   A saved scope applies until explicitly replaced. A user-selected scope takes
+   priority over inferred exclusions.
 2. Call `evidence_collect(project_ids=["demo"], scan_only=True)`. Repeat with
    `offset=next_offset` until it returns null. Read all pages before deciding.
    The scan lists eligible relative names grouped by source across the configured
@@ -49,6 +53,15 @@ request use only `portfolio_status`. Neither request starts a scan.
   `exclude_dirs={"code":[]}` to reset that source to the configured scope.
   Leave `mode` unset during sync. Only add `mode="snapshot"` for an explicit switch.
   Never pass directory selections to commit history collection.
+
+## Read the delta
+
+The collector compares the completed revision and the pinned target. A Git
+rename may appear as a deletion plus an addition. The name list is a preview.
+An edit followed by a complete revert can leave an empty net snapshot.
+For a removed path, cite the deletion message or available PR as context and
+leave the cause unknown when the text is ambiguous. Only claim a replacement
+if the new implementation supports that conclusion.
 
 ## Check coverage and read evidence
 

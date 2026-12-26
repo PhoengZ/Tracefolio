@@ -147,6 +147,73 @@ def git_workspace(workspace):
     return cfg, root, StateStore.open(cfg)
 
 
+def test_check_updates_separates_history_from_pending_without_advancing(git_workspace):
+    from test_local_sources import git
+
+    from tracefolio.status import inspect_project
+
+    cfg, root, store = git_workspace
+    route = cfg.registry.projects[0]
+    assert inspect_project(store, route, check_updates=True)["sources"][0]["update"]["status"] == "initial"
+    collect_projects(cfg, ["demo"], mode="commits")
+    saved = store.read_state("demo")
+    assert saved.pending_analysis
+    assert "update" not in inspect_project(store, route)["sources"][0]
+    idle = inspect_project(store, route, check_updates=True)
+    assert idle["has_updates"] is False and idle["pending_evidence_count"] > 0
+    (root / "one.py").write_text("checkpoint = 2\n")
+    git(root, "add", "one.py")
+    git(root, "commit", "-qm", "changed checkpoint")
+    git(root, "rm", "-q", "one.py")
+    git(root, "commit", "-qm", "remove obsolete checkpoint")
+    for _ in range(2):
+        report = inspect_project(store, route, check_updates=True)
+        assert report["has_updates"] is True
+        update = report["sources"][0]["update"]
+        assert update["paths"] == ["one.py"]
+        assert update["commit_count"] == 2
+        assert store.read_state("demo") == saved
+
+
+def test_directory_update_check_is_metadata_only_and_preserves_reviews(workspace, monkeypatch):
+    from tracefolio.sources.local_directory import LocalDirectoryProvider
+    from tracefolio.status import inspect_project
+
+    cfg, root, _ = workspace
+    collect_projects(cfg, ["demo"])
+    store = StateStore.open(cfg)
+    seed_generation(store, reviewed=True)
+    before = store.read_state("demo")
+    (root / "new.py").write_text("new = True")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("read-only check opened a source file or wrote state")
+
+    monkeypatch.setattr(LocalDirectoryProvider, "_read", forbidden)
+    monkeypatch.setattr(store, "save_state", forbidden)
+    project = cfg.registry.projects[0]
+    report = inspect_project(store, project, check_updates=True)
+    assert report["sources"][0]["update"]["paths"] == ["new.py"]
+    assert report["invalidated_work_ids"] == []
+    assert store.read_state("demo") == before
+    (root / "new.py").unlink()
+    assert inspect_project(store, project, check_updates=True)["has_updates"] is False
+
+
+def test_check_unknown_is_never_current(workspace):
+    from tracefolio.status import inspect_project
+
+    class Unavailable:
+        def check_updates(self, req, cursor):
+            raise TracefolioError("source_missing", exit_code=3)
+
+    cfg, _, _ = workspace
+    report = inspect_project(StateStore.open(cfg, read_only=True), cfg.registry.projects[0],
+                             check_updates=True, providers={"local_directory": Unavailable()})
+    assert report["has_updates"] is None
+    assert report["sources"][0]["update"] == {"status": "unknown", "error": "source_missing"}
+
+
 @pytest.mark.parametrize(("initial", "alternate"), [("snapshot", "commits"), ("commits", "snapshot")])
 def test_switch_modes_at_same_head_keeps_review_and_pending(git_workspace, initial, alternate):
     from tracefolio.state import effective_works
