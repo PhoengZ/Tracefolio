@@ -11,3 +11,6 @@ export * from "./portfolio.js";
 export * from "./status.js";
 export * from "./png_layout.js";
 export * from "./resume.js";
+export * from "./workspace_ops.js";
+export * from "./keyring.js";
+export * from "./github_oauth.js";
