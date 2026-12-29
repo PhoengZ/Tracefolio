@@ -302,7 +302,13 @@ export async function defaultHttpPost(
     throw new TracefolioError("github_unavailable", "Operation could not be completed.", 3);
   }
 
-  const text = await readBoundedResponseText(resp, MAX_RESPONSE_BYTES);
+  let text: string;
+  try {
+    text = await readBoundedResponseText(resp, MAX_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof TracefolioError) throw err;
+    throw new TracefolioError("github_unavailable", "Operation could not be completed.", 3);
+  }
   if (!resp.ok) {
     try {
       const parsed: unknown = text ? JSON.parse(text) : {};
@@ -348,13 +354,20 @@ export async function defaultHttpGet(
   }
 
   if (!resp.ok) {
+    await resp.body?.cancel().catch(() => undefined);
     if (resp.status === 401 || resp.status === 403) {
       throw new TracefolioError("github_auth_failed", "Operation could not be completed.", 3);
     }
     throw new TracefolioError("github_unavailable", "Operation could not be completed.", 3);
   }
 
-  const text = await readBoundedResponseText(resp, MAX_RESPONSE_BYTES);
+  let text: string;
+  try {
+    text = await readBoundedResponseText(resp, MAX_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof TracefolioError) throw err;
+    throw new TracefolioError("github_unavailable", "Operation could not be completed.", 3);
+  }
   const headers: Record<string, string> = {};
   resp.headers.forEach((value, key) => {
     headers[key.toLowerCase()] = value;
@@ -491,8 +504,41 @@ function parseScopes(raw: unknown): string[] {
   return Array.from(new Set(parts)).sort(compareCodePoints);
 }
 
+const UNSAFE_VERIFICATION_URI_RE = /[\s"'\\`\x00-\x1f\x7f]/;
+
+/**
+ * Validate that a GitHub Device Flow verification URI is a clean, shell-safe
+ * `https://github.com/...` URL before passing it to an OS browser launcher.
+ */
+export function validateGitHubVerificationUri(rawUrl: string): string | null {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    return null;
+  }
+  if (UNSAFE_VERIFICATION_URI_RE.test(rawUrl)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname !== "github.com" ||
+    parsed.port !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    !parsed.pathname.startsWith("/")
+  ) {
+    return null;
+  }
+  return parsed.href;
+}
+
 function defaultOpenBrowser(url: string): boolean {
-  if (!url.startsWith("https://")) {
+  const safeUrl = validateGitHubVerificationUri(url);
+  if (!safeUrl) {
     return false;
   }
   try {
@@ -500,13 +546,13 @@ function defaultOpenBrowser(url: string): boolean {
     let args: string[];
     if (process.platform === "win32") {
       command = "rundll32.exe";
-      args = ["url.dll,FileProtocolHandler", url];
+      args = ["url.dll,FileProtocolHandler", safeUrl];
     } else if (process.platform === "darwin") {
       command = "/usr/bin/open";
-      args = [url];
+      args = [safeUrl];
     } else {
       command = "xdg-open";
-      args = [url];
+      args = [safeUrl];
     }
     const child = spawn(command, args, {
       detached: true,
@@ -555,11 +601,18 @@ export async function startDeviceFlow(
     );
   }
 
-  const rawInterval = Number(data.interval ?? 5);
+  const rawInterval = Number(data.interval) || 5;
   const interval = Math.max(1, Number.isFinite(rawInterval) ? Math.trunc(rawInterval) : 5);
-  const rawExpires = Number(data.expires_in ?? 900);
+  const rawExpires = Number(data.expires_in) || 900;
   const expiresIn = Math.max(60, Number.isFinite(rawExpires) ? Math.trunc(rawExpires) : 900);
   const flowId = `ghflow-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+
+  const now = monotonicSeconds();
+  for (const [id, pending] of _PENDING_FLOWS) {
+    if (pending.expiresAt <= now) {
+      _PENDING_FLOWS.delete(id);
+    }
+  }
 
   _PENDING_FLOWS.set(flowId, {
     flowId,
@@ -567,11 +620,13 @@ export async function startDeviceFlow(
     userCode: String(userCode),
     verificationUri,
     interval,
-    expiresAt: monotonicSeconds() + expiresIn,
+    expiresAt: now + expiresIn,
     requestedScopes: [...scopes],
     includePrivate,
     clientId: cid,
   });
+
+  logger.info("device_flow_started");
 
   let browserOpened = false;
   if (openBrowser) {
@@ -750,6 +805,8 @@ export async function completeDeviceFlow(
     });
   }
 
+  logger.info("device_flow_authenticated");
+
   return {
     status: "authenticated",
     token_storage: "keyring",
@@ -767,6 +824,7 @@ export async function authStatus(options: AuthStatusOptions = {}): Promise<AuthS
       keyring: options.keyring,
       homeNamespace: options.homeNamespace,
     });
+    logger.info("auth_logout");
     return {
       authenticated: false,
       logged_out: true,
