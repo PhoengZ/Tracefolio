@@ -668,3 +668,33 @@ def test_wave3_authorship_helper_functions_parity() -> None:
     assert ts_res["classify"] == py_classify
     assert ts_res["comps"] == py_comps
     assert ts_res["support"] == py_support
+
+
+def test_wave3_round_half_to_even_exhaustive_parity() -> None:
+    """Verify exact IEEE-754 parity of roundHalfToEven vs Python round(x, 2) across all k/n (1<=n<=50)."""
+    values: list[float] = []
+    for n in range(1, 51):
+        for k in range(n + 1):
+            values.append(k / n)
+    # Include negative fractions and tricky decimals
+    values.extend([-1 / 40, -3 / 40, -7 / 40, -9 / 40, -0.125, -0.375, 0.285, 0.265, 2.675])
+    py_rounded = [round(v, 2) for v in values]
+
+    ts_res = _run_ts(
+        """
+        import fs from "node:fs";
+        import { roundHalfToEven } from "./src/authorship.ts";
+
+        const input = JSON.parse(fs.readFileSync(0, "utf8"));
+        const rounded = input.values.map((v) => roundHalfToEven(v, 2));
+        process.stdout.write(JSON.stringify({ rounded }));
+        """,
+        {"values": values},
+    )
+
+    mismatches = [
+        (v, py_r, ts_r)
+        for v, py_r, ts_r in zip(values, py_rounded, ts_res["rounded"], strict=True)
+        if py_r != ts_r
+    ]
+    assert mismatches == [], f"Rounding mismatches: {mismatches[:10]}"
