@@ -2,6 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { compareCodePoints } from "./canonical.js";
+import { TracefolioError } from "./errors.js";
+import { createLogger } from "./logger.js";
+import { isRelativeTo, rejectLinks, resolvePathPermissive } from "./privacy.js";
+
+const logger = createLogger("png_layout");
+
+export const MAX_PNG_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_PNG_DIMENSION = 16384;
+export const MAX_PNG_PIXELS = 40_000_000;
+export const MAX_PNG_INFLATED_BYTES = 160 * 1024 * 1024;
 
 export const PAGE_SIZES_IN: Readonly<Record<string, readonly [number, number]>> = {
   "us-letter": [8.5, 11.0],
@@ -136,18 +146,40 @@ const CHANNELS_BY_COLOR_TYPE: Readonly<Record<number, number>> = {
   6: 4,
 };
 
+function failPngDecode(message: string): never {
+  logger.error("png_decode_failed", "invalid_png");
+  throw new TracefolioError("invalid_png", message);
+}
+
 /**
  * Pure-Node non-interlaced 8-bit PNG decoder returning grayscale rows (0..255).
- * Matches `_decode_png_stdlib` in `src/tracefolio/resume.py` 100%.
+ * Matches `_decode_png_stdlib` in `src/tracefolio/resume.py` 100%, with strict
+ * file-size, dimension, pixel-count, and zlib decompression bounds.
  */
 export function decodePngStdlib(filePath: string): {
   readonly width: number;
   readonly height: number;
   readonly grayRows: Uint8Array[];
 } {
-  const data = fs.readFileSync(filePath);
+  const fileLabel = path.basename(filePath);
+  let fileSize: number;
+  try {
+    fileSize = fs.statSync(filePath).size;
+  } catch {
+    failPngDecode(`Could not read PNG file '${fileLabel}'.`);
+  }
+  if (fileSize > MAX_PNG_FILE_BYTES) {
+    failPngDecode(`PNG file '${fileLabel}' exceeds maximum allowed size.`);
+  }
+
+  let data: Buffer;
+  try {
+    data = fs.readFileSync(filePath);
+  } catch {
+    failPngDecode(`Could not read PNG file '${fileLabel}'.`);
+  }
   if (data.length < 8 || !data.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    throw new Error(`Not a valid PNG file: ${filePath}`);
+    failPngDecode(`Not a valid PNG file: ${fileLabel}`);
   }
 
   let pos = 8;
@@ -164,14 +196,14 @@ export function decodePngStdlib(filePath: string): {
     const chunkType = data.subarray(pos + 4, pos + 8).toString("ascii");
     pos += 8;
     if (pos + length + 4 > data.length) {
-      throw new Error(`Truncated PNG chunk '${chunkType}' in ${filePath}`);
+      failPngDecode(`Truncated PNG chunk '${chunkType}' in ${fileLabel}`);
     }
     const chunkData = data.subarray(pos, pos + length);
     pos += length + 4; // skip CRC
 
     if (chunkType === "IHDR") {
       if (chunkData.length < 13) {
-        throw new Error(`Invalid PNG IHDR chunk in ${filePath}`);
+        failPngDecode(`Invalid PNG IHDR chunk in ${fileLabel}`);
       }
       width = chunkData.readUInt32BE(0);
       height = chunkData.readUInt32BE(4);
@@ -191,21 +223,41 @@ export function decodePngStdlib(filePath: string): {
   }
 
   if (bitDepth !== 8 || interlace !== 0) {
-    throw new Error(
-      `Unsupported PNG format (bit_depth=${bitDepth}, interlace=${interlace}): ${filePath}`,
+    failPngDecode(
+      `Unsupported PNG format (bit_depth=${bitDepth}, interlace=${interlace}): ${fileLabel}`,
     );
+  }
+
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_PNG_DIMENSION ||
+    height > MAX_PNG_DIMENSION ||
+    width * height > MAX_PNG_PIXELS
+  ) {
+    failPngDecode(`Invalid or oversized PNG dimensions (${width}x${height}): ${fileLabel}`);
   }
 
   const bpp = CHANNELS_BY_COLOR_TYPE[colorType];
   if (bpp === undefined) {
-    throw new Error(`Unsupported PNG color_type=${colorType}: ${filePath}`);
+    failPngDecode(`Unsupported PNG color_type=${colorType}: ${fileLabel}`);
   }
   const stride = width * bpp;
-
-  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
   const expectedLen = height * (stride + 1);
+  if (expectedLen > MAX_PNG_INFLATED_BYTES) {
+    failPngDecode(`PNG image buffer exceeds maximum allowed size: ${fileLabel}`);
+  }
+
+  let raw: Buffer;
+  try {
+    raw = zlib.inflateSync(Buffer.concat(idatChunks), {
+      maxOutputLength: Math.min(MAX_PNG_INFLATED_BYTES, expectedLen + 65536),
+    });
+  } catch {
+    failPngDecode(`Failed to decompress PNG image data in ${fileLabel}`);
+  }
   if (raw.length < expectedLen) {
-    throw new Error(`Truncated PNG image data in ${filePath}`);
+    failPngDecode(`Truncated PNG image data in ${fileLabel}`);
   }
 
   let prev = new Uint8Array(stride);
@@ -240,7 +292,7 @@ export function decodePngStdlib(filePath: string): {
         row[i] = (row[i] + paethPredictor(left, up, upLeft)) & 0xff;
       }
     } else if (filterType !== 0) {
-      throw new Error(`Unsupported PNG filter type ${filterType}: ${filePath}`);
+      failPngDecode(`Unsupported PNG filter type ${filterType}: ${fileLabel}`);
     }
 
     prev = row;
@@ -259,7 +311,7 @@ export function decodePngStdlib(filePath: string): {
       for (let x = 0; x < width; x++) {
         const entry = palette[row[x]];
         if (!entry) {
-          throw new Error(`Invalid PNG palette index ${row[x]} in ${filePath}`);
+          failPngDecode(`Invalid PNG palette index ${row[x]} in ${fileLabel}`);
         }
         const [r, g, b] = entry;
         gray[x] = (77 * r + 150 * g + 29 * b) >> 8;
@@ -330,13 +382,28 @@ export function measurePngInkBounds(
 }
 
 function listMatchingFilesSorted(dirPath: string, ext: string): string[] {
+  rejectLinks(dirPath);
+  const resolvedDir = resolvePathPermissive(dirPath);
   const entries = fs.readdirSync(dirPath);
   const lowerExt = ext.toLowerCase();
   const matched = entries.filter((name) =>
     process.platform === "win32" ? name.toLowerCase().endsWith(lowerExt) : name.endsWith(ext),
   );
   matched.sort(compareCodePoints);
-  return matched.map((name) => path.join(dirPath, name));
+  const verified: string[] = [];
+  for (const name of matched) {
+    const childPath = path.join(dirPath, name);
+    rejectLinks(childPath);
+    const childStat = fs.lstatSync(childPath);
+    if (!childStat.isFile()) {
+      throw new TracefolioError("unsafe_root", "Discovered resume artifact is not a regular file.");
+    }
+    if (!isRelativeTo(resolvePathPermissive(childPath), resolvedDir)) {
+      throw new TracefolioError("unsafe_root", "Discovered resume artifact escaped target directory.");
+    }
+    verified.push(childPath);
+  }
+  return verified;
 }
 
 export function checkResumeLayout(
@@ -433,8 +500,9 @@ export function checkResumeLayout(
     }
     pngPath = pngs[0];
   } else {
+    rejectLinks(target);
     if (stat === null || !stat.isFile()) {
-      throw new Error(`Target path does not exist: ${target}`);
+      throw new Error(`Target path does not exist: ${path.basename(target)}`);
     }
     pngPath = target;
     pngCount = 1;

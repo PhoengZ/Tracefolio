@@ -22,7 +22,7 @@ import {
 import { Workspace } from "../src/workspace.js";
 
 function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
 }
 
 // IEEE CRC-32 table for writing synthetic valid PNG files in tests.
@@ -633,6 +633,155 @@ test("renderResume and checkLayoutForRole enforce confinement, stale cleanup, an
         err instanceof TracefolioError &&
         err.code === "rendercv_not_installed" &&
         err.exitCode === 3,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function buildRawPng(
+  width: number,
+  height: number,
+  colorType: number,
+  idatPayload: Buffer,
+): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = colorType;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idatPayload),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("security: PNG decoder rejects zero-dimension, oversized-dimension, and zlib decompression bomb without path leaks", () => {
+  const dir = makeTempDir("tf-png-sec-");
+  try {
+    // 1. Zero-dimension PNG (width=0, height=10)
+    const zeroDimPath = path.join(dir, "zero_dim.png");
+    fs.writeFileSync(zeroDimPath, buildRawPng(0, 10, 2, zlib.deflateSync(Buffer.alloc(10))));
+    assert.throws(
+      () => measurePngInkBounds(zeroDimPath),
+      (err: unknown) =>
+        err instanceof TracefolioError &&
+        err.code === "invalid_png" &&
+        !err.safeMessage.includes(dir),
+    );
+
+    // 2. Oversized dimension PNG (> 16384 width)
+    const hugeWidthPath = path.join(dir, "huge_width.png");
+    fs.writeFileSync(hugeWidthPath, buildRawPng(20000, 10, 2, zlib.deflateSync(Buffer.alloc(16))));
+    assert.throws(
+      () => measurePngInkBounds(hugeWidthPath),
+      (err: unknown) =>
+        err instanceof TracefolioError &&
+        err.code === "invalid_png" &&
+        !err.safeMessage.includes(dir),
+    );
+
+    // 3. Oversized total pixel count (10000 x 5000 = 50_000_000 > 40_000_000)
+    const hugePixelsPath = path.join(dir, "huge_pixels.png");
+    fs.writeFileSync(
+      hugePixelsPath,
+      buildRawPng(10000, 5000, 0, zlib.deflateSync(Buffer.alloc(16))),
+    );
+    assert.throws(
+      () => measurePngInkBounds(hugePixelsPath),
+      (err: unknown) =>
+        err instanceof TracefolioError &&
+        err.code === "invalid_png" &&
+        !err.safeMessage.includes(dir),
+    );
+
+    // 4. Zlib decompression bomb (small 10x10 header -> expectedLen=310, but IDAT inflates to 256 KiB)
+    const bombPath = path.join(dir, "zlib_bomb.png");
+    const bombIdat = zlib.deflateSync(Buffer.alloc(256 * 1024));
+    fs.writeFileSync(bombPath, buildRawPng(10, 10, 2, bombIdat));
+    assert.throws(
+      () => measurePngInkBounds(bombPath),
+      (err: unknown) =>
+        err instanceof TracefolioError &&
+        err.code === "invalid_png" &&
+        !err.safeMessage.includes(dir),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("security: symlinked PNG inside resume folder is rejected with unsafe_root", () => {
+  const dir = makeTempDir("tf-png-symlink-");
+  try {
+    const ws = Workspace.open(path.join(dir, "tf-home"));
+    const roleDir = path.join(ws.resumesDir, "Resume-LinkCheck");
+    fs.mkdirSync(roleDir, { recursive: true });
+
+    const outsidePng = writeSyntheticPng(path.join(dir, "outside_secret.png"), {
+      width: 85,
+      height: 110,
+      inkBox: [5, 5, 80, 105],
+    });
+    const linkedPng = path.join(roleDir, "escaped.png");
+
+    try {
+      fs.symlinkSync(outsidePng, linkedPng, "file");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EPERM" && process.platform === "win32") {
+        // Non-admin Windows without Developer Mode still allows directory junctions.
+        const outsideDir = path.join(dir, "outside_dir");
+        fs.mkdirSync(outsideDir, { recursive: true });
+        fs.symlinkSync(outsideDir, linkedPng, "junction");
+      } else {
+        throw err;
+      }
+    }
+
+    assert.throws(
+      () => checkResumeLayout(roleDir),
+      (err: unknown) => err instanceof TracefolioError && err.code === "unsafe_root",
+    );
+    assert.throws(
+      () => checkLayoutForRole(ws, { roleSlug: "LinkCheck" }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "unsafe_root",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("security: rendercv_failed sanitizes stderr to prevent path, email, and secret leaks", () => {
+  const dir = makeTempDir("tf-stderr-sec-");
+  try {
+    const ws = Workspace.open(path.join(dir, "tf-home"));
+    assert.throws(
+      () =>
+        renderResume(ws, {
+          roleSlug: "SecCheck",
+          rendercvYaml: "cv:\n  name: Test\n",
+          runner: () => [
+            1,
+            "Failed reading C:\\Users\\secret\\resume.yaml for alice@example.com with token sk-1234567890abcdef12345",
+          ],
+        }),
+      (err: unknown) => {
+        if (!(err instanceof TracefolioError)) return false;
+        assert.equal(err.code, "rendercv_failed");
+        assert.equal(err.exitCode, 4);
+        assert.ok(!err.safeMessage.includes("C:\\Users\\secret"));
+        assert.ok(!err.safeMessage.includes("alice@example.com"));
+        assert.ok(!err.safeMessage.includes("sk-1234567890abcdef12345"));
+        assert.ok(err.safeMessage.includes("[REDACTED_ABSOLUTE_PATH]"));
+        assert.ok(err.safeMessage.includes("[REDACTED_EMAIL]"));
+        assert.ok(err.safeMessage.includes("[REDACTED_CREDENTIAL]"));
+        return true;
+      },
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
