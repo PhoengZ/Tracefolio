@@ -21,6 +21,17 @@ import {
 
 export const WORKSPACE_FILENAME = "workspace.json";
 export const DEFAULT_INCLUDE_PATHS: readonly string[] = ["**"];
+const MAX_WORKSPACE_BYTES = 33554432;
+const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
+const WIN_UNC_ABS_RE = /^\\\\[^\\/]+[\\/][^\\/]+/;
+
+function isStrictAbsolutePath(rawPath: string): boolean {
+  if (!rawPath) return false;
+  if (process.platform === "win32") {
+    return WIN_DRIVE_ABS_RE.test(rawPath) || WIN_UNC_ABS_RE.test(rawPath);
+  }
+  return path.isAbsolute(rawPath);
+}
 
 function pathsEqual(a: string, b: string): boolean {
   if (process.platform === "win32") {
@@ -34,7 +45,7 @@ export function validateAbsoluteDir(
   options: { allowMissing?: boolean } = {},
 ): string {
   const allowMissing = options.allowMissing ?? false;
-  if (!rawPath || !path.isAbsolute(rawPath)) {
+  if (!isStrictAbsolutePath(rawPath)) {
     throw new TracefolioError("unsafe_root", "Path must be an absolute path.");
   }
   rejectLinks(rawPath);
@@ -78,10 +89,10 @@ export function resolveTracefolioHome(explicitHome?: string | null): string {
 
 export function atomicWriteJson(filePath: string, data: unknown): void {
   const parent = path.dirname(filePath);
-  fs.mkdirSync(parent, { recursive: true });
   const temp = path.join(parent, `${path.basename(filePath)}.tmp-${randomUUID().replace(/-/g, "")}`);
   let fd: number | null = null;
   try {
+    fs.mkdirSync(parent, { recursive: true });
     fd = fs.openSync(
       temp,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
@@ -146,8 +157,8 @@ export class Workspace {
 
   withLock<T>(fn: () => T): T {
     const lockDir = path.join(this.home, ".workspace.lock");
-    fs.mkdirSync(this.home, { recursive: true });
     try {
+      fs.mkdirSync(this.home, { recursive: true });
       fs.mkdirSync(lockDir);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {
@@ -157,13 +168,17 @@ export class Workspace {
           3,
         );
       }
-      throw err;
+      throw new TracefolioError("state_write_failed", "Operation could not be completed.", 4);
     }
     try {
       return fn();
     } finally {
-      if (fs.existsSync(lockDir)) {
+      try {
         fs.rmdirSync(lockDir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Best-effort lock release; never mask an inner exception.
+        }
       }
     }
   }
@@ -173,9 +188,13 @@ export class Workspace {
       return RouteRegistrySchema.parse({ state_dir_env: null, projects: [] });
     }
     try {
+      if (fs.statSync(this.configPath).size > MAX_WORKSPACE_BYTES) {
+        throw new TracefolioError("state_read_budget", "Operation could not be completed.", 4);
+      }
       const raw = fs.readFileSync(this.configPath, "utf8");
       return RouteRegistrySchema.parse(parseJsonLossless(raw));
-    } catch {
+    } catch (err) {
+      if (err instanceof TracefolioError) throw err;
       throw new TracefolioError("invalid_config", "Workspace configuration is invalid.");
     }
   }

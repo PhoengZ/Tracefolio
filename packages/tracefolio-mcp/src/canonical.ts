@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { EvidenceRecord } from "./contracts/evidence.js";
+import { TracefolioError } from "./errors.js";
 
 export function compareCodePoints(a: string, b: string): number {
   let ia = 0;
@@ -171,12 +172,38 @@ export function digest(value: unknown): string {
 }
 
 const INTEGER_SOURCE_RE = /^-?\d+$/;
+let losslessReviverVerified = false;
+
+function assertLosslessReviverSupport(): void {
+  if (losslessReviverVerified) return;
+  let supported = false;
+  const probe = (
+    _key: string,
+    value: unknown,
+    context?: { source?: string },
+  ): unknown => {
+    if (context !== undefined && context.source === "9007199254740993") {
+      supported = true;
+    }
+    return value;
+  };
+  JSON.parse("9007199254740993", probe as Parameters<typeof JSON.parse>[1]);
+  if (!supported) {
+    throw new TracefolioError(
+      "runtime_unsupported",
+      "Node.js >= 22 with JSON.parse reviver context.source support is required.",
+      4,
+    );
+  }
+  losslessReviverVerified = true;
+}
 
 /**
  * Lossless JSON parser using Node 22+ JSON.parse context.source reviver.
  * Preserves integers outside IEEE-754 safe range (e.g. 19-digit st_mtime_ns) as exact BigInt.
  */
 export function parseJsonLossless(text: string): unknown {
+  assertLosslessReviverSupport();
   const reviver = (
     _key: string,
     value: unknown,

@@ -24,26 +24,38 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const WB_L = "(?<![\\p{L}\\p{N}\\p{Pc}])";
+const WB_R = "(?![\\p{L}\\p{N}\\p{Pc}])";
+
 const REDACTION_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   [
     "credential",
-    /\b(?:gh[pousr]_[A-Za-z0-9_]{15,}|github_pat_[A-Za-z0-9_]{15,}|hf_[A-Za-z0-9]{15,}|sk-[A-Za-z0-9_-]{15,}|AKIA[A-Z0-9]{16})\b/g,
+    new RegExp(
+      `${WB_L}(?:gh[pousr]_[A-Za-z0-9_]{15,}|github_pat_[A-Za-z0-9_]{15,}|hf_[A-Za-z0-9]{15,}|sk-[A-Za-z0-9_-]{15,}|AKIA[A-Z0-9]{16})${WB_R}`,
+      "gu",
+    ),
   ],
   [
     "credential",
-    /\b(?:password|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization)\s*[:=]\s*[^\r\n]+/gim,
+    new RegExp(
+      `${WB_L}(?:password|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization)\\s*[:=]\\s*[^\\r\\n]+`,
+      "gimu",
+    ),
   ],
   [
     "url",
-    /\b(?:https?|postgresql?|redis|mongodb(?:\+srv)?|file):\/\/[^\s<>"'\])]+/gi,
+    new RegExp(
+      `${WB_L}(?:https?|postgresql?|redis|mongodb(?:\\+srv)?|file):\\/\\/[^\\s<>"'\\])]+`,
+      "giu",
+    ),
   ],
   [
     "email",
-    /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    new RegExp(`${WB_L}[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}${WB_R}`, "gu"),
   ],
   [
     "absolute_path",
-    /\b[A-Z]:[\\/][^\s"'<>\])]+/gi,
+    new RegExp(`${WB_L}[A-Z]:[\\\\/][^\\s"'<>\\])]+`, "giu"),
   ],
   [
     "absolute_path",
@@ -51,11 +63,14 @@ const REDACTION_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ],
   [
     "absolute_path",
-    /(?<!\\)\\\\[^\s"'<>[\](){},;]+/g,
+    /(?<!\\)\\\\[^\s"'<>[\](){},;]+/gu,
   ],
   [
     "private_ip",
-    /\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})\b/g,
+    new RegExp(
+      `${WB_L}(?:10(?:\\.\\d{1,3}){3}|192\\.168(?:\\.\\d{1,3}){2}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.\\d{1,3}){2})${WB_R}`,
+      "gu",
+    ),
   ],
 ];
 
@@ -269,6 +284,37 @@ export function mandatoryAllowed(relPath: string): boolean {
 
 const fnmatchCache = new Map<string, RegExp>();
 
+function escapeCharClassChar(ch: string): string {
+  if (ch === "\\" || ch === "]" || ch === "[" || ch === "^" || ch === "-") {
+    return `\\${ch}`;
+  }
+  return ch;
+}
+
+function buildCharClassRegex(stuff: string): string {
+  const negated = stuff.startsWith("!");
+  const body = negated ? stuff.slice(1) : stuff;
+  let classParts = "";
+  let k = 0;
+  while (k < body.length) {
+    if (k + 2 < body.length && body[k + 1] === "-") {
+      const start = body[k];
+      const end = body[k + 2];
+      k += 3;
+      if (start.charCodeAt(0) <= end.charCodeAt(0)) {
+        classParts += `${escapeCharClassChar(start)}-${escapeCharClassChar(end)}`;
+      }
+    } else {
+      classParts += escapeCharClassChar(body[k]);
+      k += 1;
+    }
+  }
+  if (classParts.length === 0) {
+    return negated ? "." : "(?!)";
+  }
+  return `[${negated ? "^" : ""}${classParts}]`;
+}
+
 function fnmatchToRegex(pattern: string): RegExp {
   const cached = fnmatchCache.get(pattern);
   if (cached) return cached;
@@ -290,13 +336,7 @@ function fnmatchToRegex(pattern: string): RegExp {
       if (j >= n) {
         regex += "\\[";
       } else {
-        let stuff = pattern.slice(i, j).replace(/\\/g, "\\\\");
-        if (stuff.startsWith("!")) {
-          stuff = `^${stuff.slice(1)}`;
-        } else if (stuff.startsWith("^") || stuff.startsWith("[")) {
-          stuff = `\\${stuff}`;
-        }
-        regex += `[${stuff}]`;
+        regex += buildCharClassRegex(pattern.slice(i, j));
         i = j + 1;
       }
     } else {
@@ -359,11 +399,43 @@ export function isRelativeTo(child: string, parent: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
+function stripWinExtendedPrefix(target: string): string {
+  if (process.platform !== "win32") return target;
+  if (target.startsWith("\\\\?\\UNC\\")) {
+    return `\\\\${target.slice(8)}`;
+  }
+  if (target.startsWith("\\\\?\\")) {
+    return target.slice(4);
+  }
+  return target;
+}
+
+function tryReadSymbolicLink(targetPath: string): string | null {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (!st.isSymbolicLink()) return null;
+    const rawTarget = stripWinExtendedPrefix(fs.readlinkSync(targetPath));
+    return path.resolve(path.dirname(targetPath), rawTarget);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return null;
+    }
+    throw err;
+  }
+}
+
 /**
  * Matches Python Path.resolve(strict=False): resolves symlinks along existing
- * path prefix and preserves any trailing non-existent segments.
+ * path prefix (including dangling symlinks/junctions) and preserves trailing
+ * non-existent segments. Enforces a hop cap to stop symlink loops.
  */
-export function resolvePathPermissive(targetPath: string): string {
+export function resolvePathPermissive(targetPath: string, hops = 0): string {
+  if (hops > MAX_SYMLINK_HOPS) {
+    throw new TracefolioError("unsafe_path");
+  }
   const abs = path.resolve(targetPath);
   try {
     return fs.realpathSync.native(abs);
@@ -373,6 +445,12 @@ export function resolvePathPermissive(targetPath: string): string {
       throw err;
     }
   }
+
+  const directLinkTarget = tryReadSymbolicLink(abs);
+  if (directLinkTarget !== null) {
+    return resolvePathPermissive(directLinkTarget, hops + 1);
+  }
+
   const missingParts: string[] = [];
   let current = abs;
   while (true) {
@@ -389,6 +467,11 @@ export function resolvePathPermissive(targetPath: string): string {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "ENOENT") {
         throw err;
+      }
+      const ancestorLinkTarget = tryReadSymbolicLink(current);
+      if (ancestorLinkTarget !== null) {
+        const combined = path.join(ancestorLinkTarget, ...missingParts.slice().reverse());
+        return resolvePathPermissive(combined, hops + 1);
       }
     }
   }
@@ -430,24 +513,74 @@ export function securePrivateRoot(dirPath: string): void {
   }
 }
 
+function checkNotSymlink(candidate: string): void {
+  try {
+    const st = fs.lstatSync(candidate);
+    if (st.isSymbolicLink()) {
+      throw new TracefolioError("unsafe_root");
+    }
+  } catch (err) {
+    if (err instanceof TracefolioError) throw err;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw new TracefolioError("unsafe_root");
+    }
+  }
+}
+
+function unnormalizedPrefixes(rawPath: string): string[] {
+  const prefixes: string[] = [];
+  let root = "";
+  let rest = rawPath;
+
+  const uncMatch = /^([\\/]{2}[^\\/]+[\\/][^\\/]+)/.exec(rawPath);
+  const driveRootMatch = /^([A-Za-z]:[\\/]+)/.exec(rawPath);
+  const driveRelMatch = /^([A-Za-z]:)/.exec(rawPath);
+  const posixRootMatch = /^(\/+)/.exec(rawPath);
+
+  if (uncMatch) {
+    root = uncMatch[1];
+    rest = rawPath.slice(root.length);
+  } else if (driveRootMatch) {
+    root = driveRootMatch[1];
+    rest = rawPath.slice(root.length);
+  } else if (driveRelMatch) {
+    root = driveRelMatch[1];
+    rest = rawPath.slice(root.length);
+  } else if (posixRootMatch) {
+    root = posixRootMatch[1];
+    rest = rawPath.slice(root.length);
+  }
+
+  let current = root;
+  if (current) {
+    prefixes.push(current);
+  }
+  const segments = rest.split(/[\\/]+/).filter((s) => s.length > 0);
+  for (const seg of segments) {
+    if (!current) {
+      current = seg;
+    } else if (current.endsWith("/") || current.endsWith("\\") || current.endsWith(":")) {
+      current = `${current}${seg}`;
+    } else {
+      current = `${current}${path.sep}${seg}`;
+    }
+    prefixes.push(current);
+  }
+  return prefixes;
+}
+
 /**
- * Checks the path and every existing ancestor before resolve() can hide a symlink or junction.
+ * Checks un-normalized prefixes (so '..' cannot lexically hide a symlink/junction)
+ * AND resolved ancestors before resolve() can hide a symlink or junction.
  */
 export function rejectLinks(targetPath: string): void {
+  for (const prefix of unnormalizedPrefixes(targetPath)) {
+    checkNotSymlink(prefix);
+  }
   let current = path.resolve(targetPath);
   while (true) {
-    try {
-      const st = fs.lstatSync(current);
-      if (st.isSymbolicLink()) {
-        throw new TracefolioError("unsafe_root");
-      }
-    } catch (err) {
-      if (err instanceof TracefolioError) throw err;
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") {
-        throw new TracefolioError("unsafe_root");
-      }
-    }
+    checkNotSymlink(current);
     const parent = path.dirname(current);
     if (parent === current) {
       break;

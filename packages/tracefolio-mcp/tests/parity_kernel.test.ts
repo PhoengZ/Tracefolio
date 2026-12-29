@@ -33,11 +33,13 @@ import {
   compareCodePoints,
   computeLedgerCoverage,
   computePolicyEpoch,
+  createLogger,
   digest,
   effectiveWorks,
   evidenceDigestBody,
   evidenceStorageDict,
   isPermanentContentError,
+  logEvent,
   logicalId,
   makeCoverage,
   makeEvidence,
@@ -675,4 +677,142 @@ test("state: logicalId, sourceIsSettled, computeLedgerCoverage, StateStore lock/
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("security regressions: dangling symlink escape, un-normalized rejectLinks, Windows drive-relative, fnmatch brackets, Thai boundaries, safePath NUL, logger", () => {
+  // [CRITICAL-1] Dangling symlink / junction pointing to non-existent file outside root -> path_escape
+  const tmp = makeTempDir("tf-sec-");
+  try {
+    const root = path.join(tmp, "repo");
+    const outsideMissing = path.join(tmp, "outside-missing-dir");
+    const sibling = path.join(tmp, "sibling");
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(sibling, { recursive: true });
+
+    const danglingLink = path.join(root, "dangling");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(outsideMissing, danglingLink, linkType);
+
+    assert.throws(
+      () => resolveAllowedPath(root, "dangling/secret.txt"),
+      (err: unknown) => err instanceof TracefolioError && err.code === "path_escape",
+    );
+
+    // [IMPORTANT-1] Un-normalized ancestor path with '..' collapsing away a junction/symlink
+    const realTarget = path.join(tmp, "real-dir");
+    fs.mkdirSync(realTarget, { recursive: true });
+    const junc = path.join(root, "junc");
+    fs.symlinkSync(realTarget, junc, linkType);
+    const traversalPath = `${junc}${path.sep}..${path.sep}sibling`;
+    assert.throws(
+      () => rejectLinks(traversalPath),
+      (err: unknown) => err instanceof TracefolioError && err.code === "unsafe_root",
+    );
+
+    // [IMPORTANT-2] Windows drive-relative paths like /foo/bar or \foo\bar rejected with unsafe_root
+    if (process.platform === "win32") {
+      for (const badWin of ["/foo/bar", "\\foo\\bar", "C:relative"]) {
+        assert.throws(
+          () => validateAbsoluteDir(badWin, { allowMissing: true }),
+          (err: unknown) => err instanceof TracefolioError && err.code === "unsafe_root",
+        );
+      }
+    }
+
+    // [IMPORTANT-5] safePath rejects NUL byte; atomicWriteJson wraps mkdir errors into state_write_failed
+    const home = path.join(tmp, "home");
+    const ws = Workspace.open(home);
+    const store = StateStore.open(ws.resolveConfig());
+    assert.throws(
+      () => store.safePath("projects", "bad\0id"),
+      (err: unknown) => err instanceof TracefolioError && err.code === "unsafe_state_path",
+    );
+
+    const blockingFile = path.join(tmp, "not-a-dir");
+    fs.writeFileSync(blockingFile, "x", "utf8");
+    assert.throws(
+      () => atomicWriteJson(path.join(blockingFile, "child.json"), { a: 1 }),
+      (err: unknown) =>
+        err instanceof TracefolioError &&
+        err.code === "state_write_failed" &&
+        !err.safeMessage.includes(blockingFile),
+    );
+    assert.throws(
+      () => store.atomicJson(path.join(blockingFile, "child.json"), { a: 1 }),
+      (err: unknown) =>
+        err instanceof TracefolioError &&
+        err.code === "state_write_failed" &&
+        !err.safeMessage.includes(blockingFile),
+    );
+
+    // [MINOR-1] Object.hasOwn guards against prototype keys like "toString" / "constructor"
+    const fakeLedger = AnalysisLedgerSchema.parse({
+      collection_revision: 0,
+    });
+    assert.equal(Object.hasOwn(fakeLedger.accepted_proposals, "toString"), false);
+
+    // [MINOR-2] Workspace.load() enforces 32 MiB read budget without reading huge file
+    const bigHome = path.join(tmp, "big-home");
+    const bigWs = Workspace.open(bigHome);
+    const fd = fs.openSync(bigWs.configPath, "w");
+    try {
+      fs.ftruncateSync(fd, 33554433);
+    } finally {
+      fs.closeSync(fd);
+    }
+    assert.throws(
+      () => bigWs.load(),
+      (err: unknown) => err instanceof TracefolioError && err.code === "state_read_budget",
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // [IMPORTANT-3] fnmatch bracket edge cases: []a], [!]], and reversed range [z-a]
+  assert.equal(matchGlob("]", "[]a]"), true);
+  assert.equal(matchGlob("a", "[]a]"), true);
+  assert.equal(matchGlob("b", "[]a]"), false);
+  assert.equal(matchGlob("x", "[!]]"), true);
+  assert.equal(matchGlob("]", "[!]]"), false);
+  assert.equal(matchGlob("a", "[z-a]"), false);
+
+  // [IMPORTANT-4] Thai-adjacent redaction matches Python \b Unicode semantics
+  const emptyPolicy: PrivacyPolicy = { literals: [], epoch: "redaction-v2" };
+  const s1 = sanitizeText("รหัสghp_1234567890abcdef12345", emptyPolicy);
+  assert.equal(s1.text, "รหัสghp_1234567890abcdef12345");
+  assert.deepEqual(s1.redactions, []);
+
+  const s2 = sanitizeText("ลิงก์https://example.com", emptyPolicy);
+  assert.equal(s2.text, "ลิงก์[REDACTED_URL]");
+  assert.deepEqual(s2.redactions, ["url"]);
+
+  const s3 = sanitizeText("อีเมลalice@example.com", emptyPolicy);
+  assert.equal(s3.text, "อีเมลalice@example.com");
+  assert.deepEqual(s3.redactions, []);
+
+  // [MINOR-4] stderr-only structured JSON logger
+  const lines: string[] = [];
+  const logger = createLogger("state", (line) => {
+    lines.push(line);
+  });
+  logger.error("lock_failed", "project_locked");
+  logEvent(
+    { log_level: "INFO", module_name: "workspace", action: "open", error_code: null },
+    (line) => {
+      lines.push(line);
+    },
+  );
+  assert.equal(lines.length, 2);
+  assert.ok(lines[0].endsWith("\n"));
+  const first = JSON.parse(lines[0]) as Record<string, unknown>;
+  assert.equal(first.log_level, "ERROR");
+  assert.equal(first.service_name, "tracefolio-mcp");
+  assert.equal(first.module_name, "state");
+  assert.equal(first.action, "lock_failed");
+  assert.equal(first.error_code, "project_locked");
+  assert.match(String(first.timestamp), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+
+  const second = JSON.parse(lines[1]) as Record<string, unknown>;
+  assert.equal(second.log_level, "INFO");
+  assert.equal(second.error_code, null);
 });

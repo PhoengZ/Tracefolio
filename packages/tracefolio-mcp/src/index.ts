@@ -6,3 +6,4 @@ export * from "./fingerprints.js";
 export * from "./workspace.js";
 export * from "./sources/base.js";
 export * from "./state.js";
+export * from "./logger.js";
