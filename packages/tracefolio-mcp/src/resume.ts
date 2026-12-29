@@ -7,7 +7,13 @@ import { compareCodePoints } from "./canonical.js";
 import { TracefolioError } from "./errors.js";
 import { createLogger } from "./logger.js";
 import { PAGE_SIZES_IN, checkResumeLayout, type LayoutMetrics } from "./png_layout.js";
-import { isRelativeTo, rejectLinks, resolvePathPermissive } from "./privacy.js";
+import {
+  createPrivacyPolicy,
+  isRelativeTo,
+  rejectLinks,
+  resolvePathPermissive,
+  sanitizeText,
+} from "./privacy.js";
 import type { Workspace } from "./workspace.js";
 
 const logger = createLogger("resume");
@@ -193,6 +199,7 @@ function atomicWriteText(filePath: string, text: string): void {
         // ignore close failure
       }
     }
+    logger.error("atomic_write_failed", "state_write_failed");
     throw new TracefolioError("state_write_failed", "Operation could not be completed.", 4);
   } finally {
     if (fs.existsSync(temp)) {
@@ -247,6 +254,7 @@ export function saveProfile(
   }
 
   atomicWriteText(profilePath, text);
+  logger.info("save_profile_succeeded");
   return { status: "saved", profile_path: profilePath };
 }
 
@@ -268,9 +276,24 @@ function matchesExt(filename: string, ext: string): boolean {
 }
 
 function listFilesByExtSorted(dirPath: string, ext: string): string[] {
+  rejectLinks(dirPath);
+  const resolvedDir = resolvePathPermissive(dirPath);
   const entries = fs.readdirSync(dirPath).filter((name) => matchesExt(name, ext));
   entries.sort(compareCodePoints);
-  return entries.map((name) => path.join(dirPath, name));
+  const verified: string[] = [];
+  for (const name of entries) {
+    const childPath = path.join(dirPath, name);
+    rejectLinks(childPath);
+    const childStat = fs.lstatSync(childPath);
+    if (!childStat.isFile()) {
+      throw new TracefolioError("unsafe_root", "Discovered resume artifact is not a regular file.");
+    }
+    if (!isRelativeTo(resolvePathPermissive(childPath), resolvedDir)) {
+      throw new TracefolioError("unsafe_root", "Discovered resume artifact escaped output directory.");
+    }
+    verified.push(childPath);
+  }
+  return verified;
 }
 
 export function renderResume(
@@ -333,7 +356,7 @@ export function renderResume(
     if (matchesExt(entry, ".png") || matchesExt(entry, ".pdf") || matchesExt(entry, ".typ")) {
       const stale = path.join(outDir, entry);
       rejectLinks(stale);
-      if (fs.statSync(stale).isFile()) {
+      if (fs.lstatSync(stale).isFile()) {
         fs.unlinkSync(stale);
       }
     }
@@ -367,6 +390,7 @@ export function renderResume(
         encoding: "utf8",
         timeout: 120_000,
         windowsHide: true,
+        shell: false,
       },
     );
 
@@ -402,9 +426,13 @@ export function renderResume(
 
   if (code !== 0) {
     logger.error("rendercv_nonzero", "rendercv_failed");
+    const safeStderr = sanitizeText(
+      stderr.trim().slice(0, 400),
+      createPrivacyPolicy([], "redaction-v2"),
+    ).text;
     throw new TracefolioError(
       "rendercv_failed",
-      `RenderCV exited with code ${code}: ${stderr.trim().slice(0, 400)}`,
+      `RenderCV exited with code ${code}: ${safeStderr}`,
       4,
     );
   }
@@ -414,6 +442,7 @@ export function renderResume(
   const layout = checkResumeLayout(outDir, { pageSize });
   const spacingAudit = auditDesignSpacing(parsed);
 
+  logger.info("render_resume_succeeded");
   return {
     status: "rendered",
     output_dir: outDir,
