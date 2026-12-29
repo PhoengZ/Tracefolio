@@ -14,3 +14,8 @@ export * from "./resume.js";
 export * from "./workspace_ops.js";
 export * from "./keyring.js";
 export * from "./github_oauth.js";
+export * from "./editing.js";
+export * from "./semantic.js";
+export * from "./investigation.js";
+export * from "./proposals.js";
+export * from "./authorship.js";
