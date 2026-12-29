@@ -455,10 +455,17 @@ export class MacOSKeyringBackend implements KeyringBackend {
   deletePassword(service: string, username: string): boolean {
     const cmd = `delete-generic-password -s ${quoteSecurityArg(service)} -a ${quoteSecurityArg(username)}\n`;
     const res = this.runInteractive(cmd, "delete");
-    if (res.status === 44 || MACOS_NOT_FOUND_RE.test(res.stderr)) {
+    const unexpectedStderr = res.stderr
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !MACOS_BENIGN_DELETE_RE.test(line));
+    if (
+      unexpectedStderr.length === 0 &&
+      (res.status === 44 || MACOS_NOT_FOUND_RE.test(res.stderr))
+    ) {
       return false;
     }
-    if (res.status !== 0) {
+    if (res.status !== 0 || unexpectedStderr.length > 0) {
       logger.debug("macos_keyring_delete_error", "security_error");
       throw new TracefolioError(
         "keyring_unavailable",
@@ -549,23 +556,44 @@ export class LinuxKeyringBackend implements KeyringBackend {
 
 export class CachedKeyringBackend implements KeyringBackend {
   private readonly inner: KeyringBackend;
-  private readonly cache = new Map<string, string | null>();
+  private readonly cache = new Map<string, Map<string, string | null>>();
 
   constructor(inner: KeyringBackend) {
     this.inner = inner;
   }
 
-  private cacheKey(service: string, username: string): string {
-    return `${service}\0${username}`;
+  private hasCached(service: string, username: string): boolean {
+    return this.cache.get(service)?.has(username) ?? false;
+  }
+
+  private getCached(service: string, username: string): string | null {
+    return this.cache.get(service)?.get(username) ?? null;
+  }
+
+  private setCached(service: string, username: string, value: string | null): void {
+    let bucket = this.cache.get(service);
+    if (!bucket) {
+      bucket = new Map<string, string | null>();
+      this.cache.set(service, bucket);
+    }
+    bucket.set(username, value);
+  }
+
+  private deleteCached(service: string, username: string): void {
+    const bucket = this.cache.get(service);
+    if (!bucket) return;
+    bucket.delete(username);
+    if (bucket.size === 0) {
+      this.cache.delete(service);
+    }
   }
 
   getPassword(service: string, username: string): string | null {
-    const key = this.cacheKey(service, username);
-    if (this.cache.has(key)) {
-      return this.cache.get(key) ?? null;
+    if (this.hasCached(service, username)) {
+      return this.getCached(service, username);
     }
     const value = this.inner.getPassword(service, username);
-    this.cache.set(key, value);
+    this.setCached(service, username, value);
     return value;
   }
 
@@ -573,7 +601,7 @@ export class CachedKeyringBackend implements KeyringBackend {
     if (usernames.length === 0) return {};
     const misses: string[] = [];
     for (const u of usernames) {
-      if (!this.cache.has(this.cacheKey(service, u)) && !misses.includes(u)) {
+      if (!this.hasCached(service, u) && !misses.includes(u)) {
         misses.push(u);
       }
     }
@@ -581,28 +609,28 @@ export class CachedKeyringBackend implements KeyringBackend {
       if (this.inner.getMultiple) {
         const fetched = this.inner.getMultiple(service, misses);
         for (const u of misses) {
-          this.cache.set(this.cacheKey(service, u), fetched[u] ?? null);
+          this.setCached(service, u, fetched[u] ?? null);
         }
       } else {
         for (const u of misses) {
-          this.cache.set(this.cacheKey(service, u), this.inner.getPassword(service, u));
+          this.setCached(service, u, this.inner.getPassword(service, u));
         }
       }
     }
     const out: Record<string, string | null> = {};
     for (const u of usernames) {
-      out[u] = this.cache.get(this.cacheKey(service, u)) ?? null;
+      out[u] = this.getCached(service, u);
     }
     return out;
   }
 
   setPassword(service: string, username: string, password: string): void {
-    this.cache.delete(this.cacheKey(service, username));
+    this.deleteCached(service, username);
     this.inner.setPassword(service, username, password);
   }
 
   deletePassword(service: string, username: string): boolean {
-    this.cache.delete(this.cacheKey(service, username));
+    this.deleteCached(service, username);
     return this.inner.deletePassword(service, username);
   }
 

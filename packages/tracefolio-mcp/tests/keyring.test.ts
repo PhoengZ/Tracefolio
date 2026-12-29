@@ -22,6 +22,7 @@ import {
   resolveClientId,
   saveToken,
   startDeviceFlow,
+  validateGitHubVerificationUri,
   type WorkspaceOwnerReader,
   type WorkspaceOwnerUpdater,
 } from "../src/github_oauth.js";
@@ -338,6 +339,19 @@ test("MacOSKeyringBackend handles not-found, ACL fail-fast timeout, and rejects 
     () => injectionKr.setPassword("svc", "user", "tok\ndelete-generic-password -s 'other'"),
     (err: unknown) => err instanceof TracefolioError && err.code === "keyring_unavailable",
   );
+
+  // Security regression: macOS deletePassword with exit 0 + ACL error stderr must throw, never return true
+  const blockedDeleteKr = new MacOSKeyringBackend({
+    runner: () => ({
+      status: 0,
+      stdout: "",
+      stderr: "security: SecKeychainItemDelete: User interaction is not allowed.\n",
+    }),
+  });
+  assert.throws(
+    () => blockedDeleteKr.deletePassword("svc", "access_token"),
+    (err: unknown) => err instanceof TracefolioError && err.code === "keyring_unavailable",
+  );
 });
 
 test("LinuxKeyringBackend uses secret-tool lookup/store/clear with stdin-only secret and shell:false", () => {
@@ -441,6 +455,30 @@ test("CachedKeyringBackend caches reads/batch reads and invalidates on setPasswo
   cached.clearCache();
   assert.equal(cached.getPassword("svc", "token_scopes"), '["repo"]');
   assert.equal(inner.getCalls, 3);
+
+  // Delimiter-free isolation: keys containing NUL bytes never collide in nested Map cache
+  const nestedInner = new Map<string, Map<string, string>>();
+  const rawKr: KeyringBackend = {
+    getPassword(s, u) {
+      return nestedInner.get(s)?.get(u) ?? null;
+    },
+    setPassword(s, u, p) {
+      let bucket = nestedInner.get(s);
+      if (!bucket) {
+        bucket = new Map();
+        nestedInner.set(s, bucket);
+      }
+      bucket.set(u, p);
+    },
+    deletePassword(s, u) {
+      return nestedInner.get(s)?.delete(u) ?? false;
+    },
+  };
+  const isoCached = new CachedKeyringBackend(rawKr);
+  isoCached.setPassword("a\0b", "c", "val-1");
+  isoCached.setPassword("a", "b\0c", "val-2");
+  assert.equal(isoCached.getPassword("a\0b", "c"), "val-1");
+  assert.equal(isoCached.getPassword("a", "b\0c"), "val-2");
 });
 
 test("createPlatformKeyring and createCachedPlatformKeyring dispatch by platform and reject unsupported OS", () => {
@@ -723,8 +761,14 @@ test("startDeviceFlow + completeDeviceFlow full public-first flow with authoriza
     process.stderr.write = origStderrWrite;
   }
 
-  // Zero-leak assertion on stderr logs
-  assert.equal(stderrChunks.join("").includes(secretToken), false);
+  // Zero-leak assertion on stderr logs + safe INFO audit events emitted
+  const stderrAll = stderrChunks.join("");
+  assert.equal(stderrAll.includes(secretToken), false);
+  assert.equal(stderrAll.includes("dev-code-secret-123"), false);
+  assert.equal(stderrAll.includes("WDJB-MJHT"), false);
+  assert.match(stderrAll, /"action":"device_flow_started"/);
+  assert.match(stderrAll, /"action":"device_flow_authenticated"/);
+  assert.match(stderrAll, /"action":"auth_logout"/);
 });
 
 test("startDeviceFlow includePrivate requests repo scope, and completeDeviceFlow handles pending timeout, expired_token, access_denied, invalid_flow, and broken keyring", async () => {
@@ -931,7 +975,106 @@ test("defaultHttpPost and defaultHttpGet enforce 1 MiB response byte budget and 
       new Response(JSON.stringify({ error: "authorization_pending" }), { status: 400 })) as typeof fetch;
     const oauthErr = await defaultHttpPost(ACCESS_TOKEN_URL, { client_id: "x" });
     assert.deepEqual(oauthErr, { error: "authorization_pending" });
+
+    // 4. Mid-stream body abort/error maps to github_unavailable (not raw AbortError/TypeError)
+    const makeAbortingResponse = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"partial":'));
+            controller.error(new DOMException("The operation was aborted", "AbortError"));
+          },
+        }),
+        { status: 200 },
+      );
+
+    globalThis.fetch = (async () => makeAbortingResponse()) as typeof fetch;
+    await assert.rejects(
+      () => defaultHttpPost(DEVICE_CODE_URL, { client_id: "x" }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "github_unavailable",
+    );
+
+    globalThis.fetch = (async () => makeAbortingResponse()) as typeof fetch;
+    await assert.rejects(
+      () => defaultHttpGet(`${GITHUB_API_BASE}/user`, "gho_NEVER_LEAK_STREAM_ERR"),
+      (err: unknown) => {
+        assert.ok(err instanceof TracefolioError);
+        assert.equal(err.code, "github_unavailable");
+        assert.equal(err.message.includes("gho_NEVER_LEAK_STREAM_ERR"), false);
+        return true;
+      },
+    );
+
+    // 5. Non-OK response body is cancelled before throwing in defaultHttpGet
+    let bodyCancelled = false;
+    globalThis.fetch = (async () => {
+      const resp = new Response('{"message":"Server Error"}', { status: 500 });
+      const origBody = resp.body!;
+      const origCancel = origBody.cancel.bind(origBody);
+      origBody.cancel = (...args: Parameters<typeof origCancel>) => {
+        bodyCancelled = true;
+        return origCancel(...args);
+      };
+      return resp;
+    }) as typeof fetch;
+    await assert.rejects(
+      () => defaultHttpGet(`${GITHUB_API_BASE}/user`, "gho_NEVER_LEAK_CANCEL"),
+      (err: unknown) => err instanceof TracefolioError && err.code === "github_unavailable",
+    );
+    assert.equal(bodyCancelled, true);
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("validateGitHubVerificationUri strictly enforces https://github.com/ and rejects injection payloads", () => {
+  assert.equal(
+    validateGitHubVerificationUri("https://github.com/login/device"),
+    "https://github.com/login/device",
+  );
+  assert.equal(
+    validateGitHubVerificationUri("https://github.com/login/device?user_code=ABCD-1234"),
+    "https://github.com/login/device?user_code=ABCD-1234",
+  );
+
+  const rejected = [
+    "",
+    "http://github.com/login/device",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "https://evil.example/login/device",
+    "https://github.com.evil.com/login/device",
+    "https://user@github.com/login/device",
+    "https://user:pass@github.com/login/device",
+    "https://github.com:8443/login/device",
+    "https://github.com/login/device --flag",
+    'https://github.com/login/"device"',
+    "https://github.com/login/'device'",
+    "https://github.com/login\\device",
+    "https://github.com/login/`id`",
+    "https://github.com/login\n/device",
+    "https://github.com/login\x00/device",
+  ];
+  for (const bad of rejected) {
+    assert.equal(validateGitHubVerificationUri(bad), null, `Expected rejection for: ${JSON.stringify(bad)}`);
+  }
+});
+
+test("startDeviceFlow defaults falsy interval=0/expires_in=0 like Python and rejects unsafe browser URLs", async () => {
+  await withEnv({ TRACEFOLIO_GITHUB_CLIENT_ID: "Ov23liTestClientId123" }, async () => {
+    const started = await startDeviceFlow({
+      openBrowser: true,
+      httpPost: async () => ({
+        device_code: "dev-falsy-0",
+        user_code: "ZERO-0000",
+        verification_uri: "https://evil.example/phish",
+        interval: 0,
+        expires_in: 0,
+      }),
+    });
+    assert.equal(started.interval, 5);
+    assert.equal(started.expires_in, 900);
+    // defaultOpenBrowser refuses non-github.com verification_uri without spawning
+    assert.equal(started.browser_opened, false);
+  });
 });
