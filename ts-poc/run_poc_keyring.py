@@ -450,9 +450,13 @@ def main() -> int:
         return 0 if summary["failed"] == 0 else 1
 
     finally:
-        # Guaranteed cleanup of synthetic test credentials in both engines
-        with contextlib.suppress(Exception):
-            _delete_token(home_namespace=isolated_ns)
+        # Guaranteed cleanup of synthetic test credentials.
+        # On macOS, avoid calling Python `_delete_token` on items owned by `/usr/bin/security`
+        # because `keyring.backends.macOS` calls `get_password` first without a timeout and
+        # would block on an unattended Keychain ACL prompt; TS cleanup + ephemeral keychain delete handle it.
+        if sys.platform != "darwin":
+            with contextlib.suppress(Exception):
+                _delete_token(home_namespace=isolated_ns)
         with contextlib.suppress(Exception):
             run_ts(["keyring-delete", "--namespace", isolated_ns])
         shutil.rmtree(SANDBOX_DIR, ignore_errors=True)

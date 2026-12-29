@@ -46,11 +46,8 @@ export function deleteToken(
   let removed = false;
   for (const key of [TOKEN_KEY, SCOPES_KEY]) {
     try {
-      const existing = kr.getPassword(service, key);
-      if (existing !== null) {
-        if (kr.deletePassword(service, key)) {
-          removed = true;
-        }
+      if (kr.deletePassword(service, key)) {
+        removed = true;
       }
     } catch {
       // ignore missing/unavailable during delete

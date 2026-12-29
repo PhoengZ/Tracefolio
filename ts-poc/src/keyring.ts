@@ -248,8 +248,9 @@ export class WindowsKeyringBackend implements KeyringBackend {
 // ============================================================================
 
 function macEscapeSecurityArg(val: string): string {
-  // Double-quoted argument for `security -i` interactive stdin mode
-  return '"' + val.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  // Single-quoted argument for `security -i` interactive stdin mode so JSON double quotes
+  // in `token_scopes` pass through literally without backslash-escape ambiguities.
+  return "'" + val.replace(/'/g, "'\\''") + "'";
 }
 
 export class MacOSKeyringBackend implements KeyringBackend {
@@ -257,6 +258,16 @@ export class MacOSKeyringBackend implements KeyringBackend {
   private readonly timeoutMs = 4000;
 
   constructor(private readonly runner: CommandRunner = defaultCommandRunner) {}
+
+  private debugLog(op: string, res: CommandRunResult): void {
+    if (process.env.TRACEFOLIO_KEYRING_DEBUG === "1") {
+      const errMsg = res.error ? res.error.message : "";
+      const stderrSafe = res.stderr.trim().slice(0, 200);
+      process.stderr.write(
+        `[macOS-keyring:${op}] status=${res.status} err=${errMsg} stderr=${stderrSafe}\n`
+      );
+    }
+  }
 
   getPassword(service: string, username: string): string | null {
     const res = this.runner(
@@ -266,22 +277,28 @@ export class MacOSKeyringBackend implements KeyringBackend {
       this.timeoutMs
     );
     if (res.error) {
+      this.debugLog("get", res);
       throw new TracefolioError("keyring_unavailable", "macOS Keychain CLI unavailable or timed out.");
     }
     if (res.status !== 0) {
+      this.debugLog("get-miss", res);
       return null;
     }
     return res.stdout.replace(/\r?\n$/, "");
   }
 
   setPassword(service: string, username: string, password: string): void {
+    // Delete any existing item first instead of relying on `-U`, which can trigger
+    // interactive Keychain ACL modification prompts on headless macOS sessions.
+    this.deletePassword(service, username);
     // Use interactive mode `-i` so the password travels strictly through stdin, NEVER argv.
     // `-T /usr/bin/security` grants trusted access to security CLI for future reads without prompting.
     const cmdLine =
-      `add-generic-password -U -T /usr/bin/security -s ${macEscapeSecurityArg(service)} ` +
+      `add-generic-password -T /usr/bin/security -s ${macEscapeSecurityArg(service)} ` +
       `-a ${macEscapeSecurityArg(username)} -w ${macEscapeSecurityArg(password)}\n`;
     const res = this.runner("/usr/bin/security", ["-i"], cmdLine, this.timeoutMs);
     if (res.error || res.status !== 0) {
+      this.debugLog("set", res);
       throw new TracefolioError("keyring_unavailable", "Failed to store credential in macOS Keychain.");
     }
   }
@@ -294,6 +311,7 @@ export class MacOSKeyringBackend implements KeyringBackend {
       this.timeoutMs
     );
     if (res.error) {
+      this.debugLog("delete", res);
       return false;
     }
     return res.status === 0;
@@ -397,11 +415,13 @@ export function runCrossOsAdapterContractTests(): {
   const linuxDel = linuxBackend.deletePassword("tracefolio-github-oauth-test", "access_token");
 
   const checks = {
-    mac_uses_stdin_interactive:
-      macCalls[0].cmd === "/usr/bin/security" &&
-      macCalls[0].args.length === 1 &&
-      macCalls[0].args[0] === "-i" &&
-      (macCalls[0].input ?? "").includes(secret),
+    mac_uses_stdin_interactive: macCalls.some(
+      (c) =>
+        c.cmd === "/usr/bin/security" &&
+        c.args.length === 1 &&
+        c.args[0] === "-i" &&
+        (c.input ?? "").includes(secret)
+    ),
     mac_secret_absent_from_argv: macCalls.every((c) => !c.args.join(" ").includes(secret)),
     mac_get_and_delete_ok: macGot === secret && macDel === true,
     linux_uses_stdin_store:

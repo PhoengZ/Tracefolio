@@ -63,6 +63,9 @@ jobs:
 
       - name: Run Test K1-K7 OS Keyring suite on macOS (real /usr/bin/security + ephemeral keychain)
         if: runner.os == 'macOS'
+        timeout-minutes: 3
+        env:
+          TRACEFOLIO_KEYRING_DEBUG: "1"
         run: |
           set -euo pipefail
           KC_NAME="tracefolio-poc-ephemeral.keychain-db"
@@ -72,7 +75,6 @@ jobs:
           security default-keychain -s "$KC_NAME"
           security unlock-keychain -p "$KC_PASS" "$KC_NAME"
           security set-keychain-settings -t 3600 "$KC_NAME"
-          security set-keychain-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC_NAME" || true
           trap 'security delete-keychain "$KC_NAME" || true' EXIT
           python ts-poc/run_poc_keyring.py
 
