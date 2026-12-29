@@ -180,7 +180,7 @@ async function main(): Promise<void> {
     if (cmd === "keyring-get") {
       const ns = getArg(args, "--namespace")!;
       const { token, source } = getGithubToken({ homeNamespace: ns });
-      const scopes = getStoredScopes({ homeNamespace: ns });
+      const scopes = token !== null ? getStoredScopes({ homeNamespace: ns }) : [];
       // For PoC verification only, return sha256 digest of the token (NOT raw token in prod!)
       // plus an opt-in --verify-sha256 check so raw tokens stay unprinted if desired.
       const expectedSha = getArg(args, "--expected-sha256");

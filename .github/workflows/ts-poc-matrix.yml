@@ -72,6 +72,7 @@ jobs:
           security default-keychain -s "$KC_NAME"
           security unlock-keychain -p "$KC_PASS" "$KC_NAME"
           security set-keychain-settings -t 3600 "$KC_NAME"
+          security set-keychain-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC_NAME" || true
           trap 'security delete-keychain "$KC_NAME" || true' EXIT
           python ts-poc/run_poc_keyring.py
 

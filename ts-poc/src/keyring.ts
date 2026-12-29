@@ -17,15 +17,21 @@ export interface CommandRunResult {
 export type CommandRunner = (
   command: string,
   args: string[],
-  input?: string
+  input?: string,
+  timeoutMs?: number
 ) => CommandRunResult;
 
-export const defaultCommandRunner: CommandRunner = (command, args, input) => {
+export const defaultCommandRunner: CommandRunner = (
+  command,
+  args,
+  input,
+  timeoutMs = 15000
+) => {
   const res = spawnSync(command, args, {
     input,
     encoding: "utf8",
     windowsHide: true,
-    timeout: 15000,
+    timeout: timeoutMs,
     maxBuffer: 1024 * 1024,
   });
   return {
@@ -247,19 +253,20 @@ function macEscapeSecurityArg(val: string): string {
 }
 
 export class MacOSKeyringBackend implements KeyringBackend {
+  // Tight timeout prevents unattended Keychain ACL dialogs from stalling stdio MCP servers.
+  private readonly timeoutMs = 4000;
+
   constructor(private readonly runner: CommandRunner = defaultCommandRunner) {}
 
   getPassword(service: string, username: string): string | null {
-    const res = this.runner("/usr/bin/security", [
-      "find-generic-password",
-      "-s",
-      service,
-      "-a",
-      username,
-      "-w",
-    ]);
+    const res = this.runner(
+      "/usr/bin/security",
+      ["find-generic-password", "-s", service, "-a", username, "-w"],
+      undefined,
+      this.timeoutMs
+    );
     if (res.error) {
-      throw new TracefolioError("keyring_unavailable", "macOS Keychain CLI unavailable.");
+      throw new TracefolioError("keyring_unavailable", "macOS Keychain CLI unavailable or timed out.");
     }
     if (res.status !== 0) {
       return null;
@@ -269,23 +276,23 @@ export class MacOSKeyringBackend implements KeyringBackend {
 
   setPassword(service: string, username: string, password: string): void {
     // Use interactive mode `-i` so the password travels strictly through stdin, NEVER argv.
+    // `-T /usr/bin/security` grants trusted access to security CLI for future reads without prompting.
     const cmdLine =
-      `add-generic-password -U -s ${macEscapeSecurityArg(service)} ` +
+      `add-generic-password -U -T /usr/bin/security -s ${macEscapeSecurityArg(service)} ` +
       `-a ${macEscapeSecurityArg(username)} -w ${macEscapeSecurityArg(password)}\n`;
-    const res = this.runner("/usr/bin/security", ["-i"], cmdLine);
+    const res = this.runner("/usr/bin/security", ["-i"], cmdLine, this.timeoutMs);
     if (res.error || res.status !== 0) {
       throw new TracefolioError("keyring_unavailable", "Failed to store credential in macOS Keychain.");
     }
   }
 
   deletePassword(service: string, username: string): boolean {
-    const res = this.runner("/usr/bin/security", [
-      "delete-generic-password",
-      "-s",
-      service,
-      "-a",
-      username,
-    ]);
+    const res = this.runner(
+      "/usr/bin/security",
+      ["delete-generic-password", "-s", service, "-a", username],
+      undefined,
+      this.timeoutMs
+    );
     if (res.error) {
       return false;
     }
