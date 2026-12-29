@@ -10,6 +10,7 @@ build/
 dist/
 .superpowers/
 .gemini/
+.worktrees/
 .env
 .env.*
 *.env
