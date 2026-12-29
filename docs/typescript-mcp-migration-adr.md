@@ -180,8 +180,22 @@ flowchart LR
 - **Cold Startup Latency (avg 5 runs):** TS **114.6–153.3 ms** vs Python import **3,197–3,747 ms** (**TS เร็วกว่า ~25–28 เท่า** ยังไม่รวม `uvx`)
 - **Windows Keyring Latency (`keyring-get` avg 5 runs):** **2,406.8 ms** (เนื่องจากเรียก PowerShell `Add-Type` 2 รอบต่อ 1 คำสั่ง) → **ข้อกำหนด Production Phase 2:** ทำ **Batch Read** ใน 1 PowerShell call + **In-Memory Session Cache** ใน long-lived MCP Server (ลด latency รอบถัดไปเหลือ `< 0.1 ms`)
 
-### 6.1 สถานะการยืนยัน Cross-OS CI Matrix (GitHub Actions)
-- *อยู่ระหว่างการรัน `ts-poc-matrix.yml` บน `ubuntu-latest` (`secret-tool`), `macos-latest` (`/usr/bin/security -i`), และ `windows-latest` (`WinVaultKeyring`) — จะอัปเดตผลจริงหลัง CI เสร็จสมบูรณ์*
+### 6.1 ผลการยืนยัน Cross-OS CI Matrix บน GitHub Actions จริง (ผ่านครบทั้ง 3 OS — 54/54 Assertions)
+
+รันยืนยันบนเครื่อง OS จริงผ่าน `.github/workflows/ts-poc-matrix.yml` บน branch `poc/ts-parity` (commit `f7a9f58`, Bundle ขนาด **66.4 KB / 68,005 bytes**, `0` native `.node` addons):
+- **TypeScript PoC Cross-OS Parity & Keyring Matrix:** Run `52463912080` — **SUCCESS** (`https://github.com/PhoengZ/Tracefolio/actions/runs/52463912080`)
+- **Synthetic verification (`ci.yml` เดิม):** Run `52463912103` — **SUCCESS** (`https://github.com/PhoengZ/Tracefolio/actions/runs/52463912103` — `ruff check .` + `pytest` ผ่าน 100% ไม่มี regression)
+
+| OS Runner (GitHub Actions) | เวลารัน Job | Test A & B (Parity) | Test K1–K7 (Real OS Keyring) | TS Startup vs Python | Keyring Read Avg |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`ubuntu-latest`** (Linux `secret-tool` + `gnome-keyring`) | 32s | **11/11 PASS** | **7/7 PASS** (Bidirectional Py ↔ TS 100%) | **26.0 ms** vs 668.0 ms (**25.7x**) | **45.3 ms** |
+| **`macos-latest`** (macOS `/usr/bin/security -i`) | 37s | **11/11 PASS** | **7/7 PASS** (ACL fail-fast `4.05s` + full `security -i` write/update/delete/sync) | **52.0 ms** vs 865.1 ms (**16.6x**) | **92.3 ms** |
+| **`windows-latest`** (Windows `WinVaultKeyring` + Advapi32 stdin) | 1m 5s | **11/11 PASS** | **7/7 PASS** (Bidirectional Py ↔ TS 100%) | **46.5 ms** vs 715.1 ms (**15.4x**) | **629.4 ms** |
+
+**ข้อค้นพบสำคัญบน macOS จริง (จับได้จาก CI และแก้ไขผ่านแล้ว):**
+1. **Per-Binary Keychain ACL:** macOS Keychain ผูกสิทธิ์อ่านไว้กับ binary ที่สร้าง item (`python3` vs `/usr/bin/security`) ทำให้ `/usr/bin/security` อ่าน item ของ Python เงียบ ๆ ไม่ได้ใน headless session — **แนวทาง Production:** ใส่ fail-fast timeout (`4s`) เพื่อไม่ให้ MCP server ค้าง หากอ่าน legacy Python item ไม่ได้จะคืน `authenticated: false` ให้ผู้ใช้รัน `/tracefolio:setup` ใหม่ 1 ครั้ง (15 วินาที, ไม่เสียข้อมูลงาน/evidence ใด ๆ)
+2. **Delete-Before-Add + Single-Quoted `security -i`:** การใช้ `add-generic-password -U` เพื่อทับ item เดิมและการ escape `\"` ใน JSON `token_scopes` ชน ACL/quoting บน macOS — แก้ด้วย **ลบก่อนเพิ่ม (`delete-generic-password` → `add-generic-password -T /usr/bin/security`)** และใช้ single quotes ผ่าน `stdin` ทำให้ write/update/read/delete ผ่าน 100% ใน **92.3 ms**
+3. **Delete โดยไม่ Pre-Read:** `deleteToken()` ควรเรียก `deletePassword()` ตรง ๆ โดยไม่เรียก `getPassword()` ก่อน เพื่อเลี่ยง ACL prompt และลดเวลา logout ลงครึ่งหนึ่ง
 
 ---
 
