@@ -54,6 +54,7 @@ Tracefolio ออกแบบมาให้เป็น **Local-First, Zero-Bac
 | **R7** | **ผู้ใช้บางส่วนไม่มี `node`/`npx` หรือมี Node เวอร์ชันเก่าเกินไป** | **Medium** | **Low–Medium** | `.mcp.json`, `mcp.json`, `mcp_config.json` | กำหนดเป้าหมาย `Node >= 20` (LTS ที่มี `fetch` และ `node:crypto` ในตัว ไม่ต้องพึ่ง polyfill), ลด dependency ภายนอกให้เหลือน้อยที่สุด, และจัดทำ `.mcpb` (`"type": "node"`) ควบคู่สำหรับ Claude Desktop |
 | **R8** | **ความแตกต่างของ Regex / Path Matching / Symlink Guard ระหว่าง Python กับ Node** | **Medium** | **Medium** | `privacy.py:20-137`, `workspace.py:30-46` | Python ใช้ `fnmatchcase`, `re` flags (`(?im)` inline flags ซึ่ง JS RegExp ไม่รองรับ inline `(?i)`!), และ `Path.resolve()` ต้องแปลง Regex ทั้งหมดใน `privacy.py` และ `sources/base.py` เป็น JS RegExp ที่เทียบเท่าพร้อม unit test ทุก pattern |
 | **R9** | **ภาระดูแลสอง Codebase ช่วงเปลี่ยนผ่าน (Dual-Maintenance & Drift)** | **Medium** | **Medium** | `src/tracefolio/` + TS codebase ใหม่ | ประกาศ **Feature Freeze** บน Python Core ระหว่างการย้าย (รับเฉพาะ critical bugfix) และกำหนดกรอบเวลาการย้ายราย Phase ให้ชัดเจน ไม่ปล่อยค้างเป็น Hybrid ถาวร |
+| **R10** | **64-bit `st_mtime_ns` Integer Precision Loss ใน JS `JSON.parse()`** (ทำให้ `LocalDirectoryProvider.check_updates()` มองว่าทุกไฟล์เปลี่ยนตลอดเวลา) | **High** | **High** | `sources/local_directory.py:36-38`, `state.py:163-169` | Python เก็บ nanosecond 19 หลัก (เกิน `Number.MAX_SAFE_INTEGER` 16 หลัก) — ฝั่ง TS ต้องใช้ **Node >= 22 LTS** อ่านด้วย `JSON.parse` `context.source` reviver เป็น `BigInt` และ serialize กลับเป็น raw integer digits ตรง ๆ (**พิสูจน์แล้วผ่านใน PoC A5 & B3**) |
 
 ---
 
@@ -146,10 +147,46 @@ flowchart LR
 - ลบ Hybrid Python proxy layer ออกเพื่อลดความซับซ้อน
 - (Optional) เพิ่มแพ็กเกจ `.mcpb` (`"type": "node"`) เพื่อรองรับการติดตั้ง 1-click บน Claude Desktop โดยไม่ต้องใช้แม้แต่ `npx`
 
+- **R3 (OS Keyring บน Windows):** Python `keyring` (`WinVaultKeyring`) ย้าย key แรกไปเก็บใต้ compound target `access_token@<service>` และเข้ารหัส UTF-16LE — **พิสูจน์แล้วใน PoC K1–K7 ว่า Zero-Native-Addon Adapter (PowerShell `Advapi32` ผ่าน `stdin`) ใช้งานร่วมกับ Python ได้ 100% โดยไม่ต้องล็อกอินใหม่**
+
 ---
 
-## 5. สรุปข้อเสนอแนะก่อนเริ่มลงมือ
+## 5. แผนย้ายระบบราย Module (Per-Module Hybrid Blueprint)
 
-1. **เริ่มจาก Phase 0 (Golden Parity Harness) ก่อนเขียน TS code ตัวแรกเสมอ** — เพราะความเสี่ยงระดับ Critical ทั้งหมด (R1, R2, R4) อยู่ที่ความตรงกันของ Hash/Canonical JSON ไม่ใช่ความซับซ้อนของ MCP protocol
-2. **ยอมรับการ Re-login GitHub 1 ครั้งบน Windows หากจำเป็น (R3)** — อย่าใช้เวลาเกินความจำเป็นไปกับการ reverse-engineer native C++ addon สำหรับ Windows Credential Manager (ซึ่งจะทำให้เสียข้อได้เปรียบเรื่อง single-file pure-JS bundle); ให้ลองอ่านผ่าน PowerShell/Win32 P/Invoke ในกรอบที่ปลอดภัยก่อน หากไม่เสถียรให้ fallback ไปแจ้งผู้ใช้รัน `/tracefolio:setup` ใหม่ซึ่งใช้เวลาเพียง 15 วินาที
-3. **ยึดหลัก Decoupled Resume Renderer (R6)** — ทำให้ผู้ใช้ 100% ใช้งาน Portfolio, GitHub OAuth, Evidence Collection, Authorship Audit, และ Layout Check ได้ทันทีแบบไม่ต้องลง `uv`/Python ส่วนการ render PDF ด้วย RenderCV ค่อยเรียกเฉพาะตอนจำเป็น หรือเปลี่ยนเป็น Typst binary ในระยะถัดไป
+เพื่อรักษาความเสถียรของ Evidence และ Works เดิมที่เคย Verify (`user_reviewed`) ลำดับการย้ายแบ่งเป็น **5 Tiers**:
+
+| Tier | Modules (Python เดิม) | ลักษณะการย้าย & เกราะป้องกัน Verified Evidence |
+| :---: | :--- | :--- |
+| **Tier 0** | `contracts/*`, `errors.py`, `privacy.py`, `sources/base.py`, `workspace.py` (read), `state.py` | **Parity Kernel:** ต้องผ่าน byte-level Golden Fixture Parity (`canonicalJson`, `pythonDefaultJsonDumps`, `BigInt` `st_mtime_ns`, regex redaction, `mkdir` atomic lock) |
+| **Tier 1** | `portfolio.py`, `status.py` (saved mode), `workspace.py` (`list`), `resume.py` (`get_profile`, `check_layout`) | **Read-Only Cutover:** ไม่เขียนไฟล์ใด ๆ ใน `~/.tracefolio/`, เปิด `TRACEFOLIO_SHADOW_VERIFY=1` เทียบผลกับ Python แบบเรียลไทม์ |
+| **Tier 2** | `auth/github_oauth.py`, `sources/github_api.py` (`list_repos`), `workspace.py` (writes), `resume.py` (`save_profile`) | **Config & Auth Write:** ย้าย `github_auth_*` ทั้ง 3 tools พร้อมกัน (แชร์ `_PENDING_FLOWS`), ใช้ OS Keyring adapter + In-Memory Session Cache |
+| **Tier 3** | `editing.py`, `investigation.py` + `semantic.py` + `proposals.py`, `authorship.py` | **Verified Work Mutation:** ย้าย `investigation_packet(create)` คู่ `proposal_apply` เสมอ, บังคับ Round-Trip Test (TS write → Python read) เพื่อการันตี rollback |
+| **Tier 4** | `collection.py`, `sources/{local_git,local_directory,github_api,notebooks,pdfs,changes}.py`, `resume.py` (`render`) | **Collectors & Decoupled Resume:** คง `resume_render(action="render")` เป็น optional external runner (`rendercv` / Typst) เพื่อไม่ให้บวม Core Bundle |
+
+---
+
+## 6. ผลการทดสอบ PoC (Worktree `poc/ts-parity` — Local Windows)
+
+สร้าง isolated worktree `.worktrees/poc-ts-parity` (ไม่แตะ branch `main` และไม่แตะ `~/.tracefolio/` จริง; Python baseline `229 passed`) และทดสอบ **Single-File `esbuild` Bundle (`ts-poc/dist/poc-cli.mjs`, ขนาด 65.8 KB, `0` native `.node` addons)** ครบ **18 เคส — ผ่าน 18 / 18 (100%)**:
+
+| ชุดทดสอบ | เคสที่ผ่าน | ผลลัพธ์สำคัญที่พิสูจน์แล้ว |
+| :--- | :---: | :--- |
+| **Test A (Backward Compat: Python → TS)** | **7/7 PASS** (`A1–A7`) | `policy.json` epoch (multi-redact + ภาษาไทย), Legacy + Unicode evidence SHA-256, `route_fingerprint`, คงสถานะ `user_reviewed` ไม่เกิด `route_changed`, 64-bit `st_mtime_ns` (`1735448400123456789` exact), Privacy Regex 8/8, Pure-Node `node:zlib` PNG layout ตรงทุก pixel |
+| **Test B (Forward / Rollback: TS → Python)** | **4/4 PASS** (`B1–B4`) | Python อ่าน `ev-*` ที่ TS สร้างผ่าน 100%, Generation 1 คงอยู่หลัง TS ทำ Round 2+ `amend_work` (rev=2), 64-bit `st_mtime_ns` ไม่เพี้ยนหลัง TS save `state.json`, Shared `mkdir` lock ชนกันได้ทั้ง 2 ทิศทาง |
+| **Test K (OS Keyring & OAuth Interop — R3)** | **7/7 PASS** (`K1–K7`) | Python `WinVaultKeyring` (compound target `access_token@<service>` + UTF-16LE) ↔ TS อ่าน/เขียน/ลบข้ามภาษาได้ 100%, Zero-leak (ส่งผ่าน `stdin` เท่านั้น), Mock Device Flow sync `workspace.json` ข้ามภาษาผ่าน 100%, macOS/Linux stdin adapter contracts ผ่าน 6/6 |
+
+**ตัวชี้วัดประสิทธิภาพจากการวัดจริง (Windows, Node v24.19.0 vs Python 3.12.3):**
+- **ขนาด Single-File Bundle (`dist/poc-cli.mjs`):** **65.8 KB** (`67,383 bytes`), build time **~30 ms**, `0` runtime dependencies
+- **Cold Startup Latency (avg 5 runs):** TS **114.6–153.3 ms** vs Python import **3,197–3,747 ms** (**TS เร็วกว่า ~25–28 เท่า** ยังไม่รวม `uvx`)
+- **Windows Keyring Latency (`keyring-get` avg 5 runs):** **2,406.8 ms** (เนื่องจากเรียก PowerShell `Add-Type` 2 รอบต่อ 1 คำสั่ง) → **ข้อกำหนด Production Phase 2:** ทำ **Batch Read** ใน 1 PowerShell call + **In-Memory Session Cache** ใน long-lived MCP Server (ลด latency รอบถัดไปเหลือ `< 0.1 ms`)
+
+### 6.1 สถานะการยืนยัน Cross-OS CI Matrix (GitHub Actions)
+- *อยู่ระหว่างการรัน `ts-poc-matrix.yml` บน `ubuntu-latest` (`secret-tool`), `macos-latest` (`/usr/bin/security -i`), และ `windows-latest` (`WinVaultKeyring`) — จะอัปเดตผลจริงหลัง CI เสร็จสมบูรณ์*
+
+---
+
+## 7. สรุปข้อเสนอแนะก่อนเริ่มลงมือ
+
+1. **กำหนด Minimum Runtime เป็น `Node >= 22 LTS`** — เพื่อใช้ native `JSON.parse` `context.source` + `BigInt` สำหรับแก้ **R10** โดยไม่ต้องเพิ่ม dependency
+2. **ใช้ Batch Read + In-Memory Session Cache สำหรับ Windows Keyring (R3)** — เพื่อคงความเป็น Pure-JS Single-File Bundle (`0` native addons) พร้อมคง UX เร็วระดับ millisecond ระหว่าง session
+3. **ยึดหลัก Decoupled Resume Renderer (R6)** — ทำให้ผู้ใช้ 100% ใช้งาน Core 13 Tools + `get_profile` / `save_profile` / `check_layout` ได้ทันทีแบบไม่ต้องลง `uv`/Python ส่วนการ render PDF ด้วย RenderCV ค่อยเรียกเฉพาะตอนจำเป็น หรือเปลี่ยนเป็น Typst binary ในระยะถัดไป
