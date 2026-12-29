@@ -147,11 +147,9 @@ flowchart LR
 - ลบ Hybrid Python proxy layer ออกเพื่อลดความซับซ้อน
 - (Optional) เพิ่มแพ็กเกจ `.mcpb` (`"type": "node"`) เพื่อรองรับการติดตั้ง 1-click บน Claude Desktop โดยไม่ต้องใช้แม้แต่ `npx`
 
-- **R3 (OS Keyring บน Windows):** Python `keyring` (`WinVaultKeyring`) ย้าย key แรกไปเก็บใต้ compound target `access_token@<service>` และเข้ารหัส UTF-16LE — **พิสูจน์แล้วใน PoC K1–K7 ว่า Zero-Native-Addon Adapter (PowerShell `Advapi32` ผ่าน `stdin`) ใช้งานร่วมกับ Python ได้ 100% โดยไม่ต้องล็อกอินใหม่**
-
 ---
 
-## 5. แผนย้ายระบบราย Module (Per-Module Hybrid Blueprint)
+## 5. แผนย้ายระบบราย Module (Per-Module Hybrid Blueprint & Compatibility How-To)
 
 เพื่อรักษาความเสถียรของ Evidence และ Works เดิมที่เคย Verify (`user_reviewed`) ลำดับการย้ายแบ่งเป็น **5 Tiers**:
 
@@ -162,6 +160,156 @@ flowchart LR
 | **Tier 2** | `auth/github_oauth.py`, `sources/github_api.py` (`list_repos`), `workspace.py` (writes), `resume.py` (`save_profile`) | **Config & Auth Write:** ย้าย `github_auth_*` ทั้ง 3 tools พร้อมกัน (แชร์ `_PENDING_FLOWS`), ใช้ OS Keyring adapter + In-Memory Session Cache |
 | **Tier 3** | `editing.py`, `investigation.py` + `semantic.py` + `proposals.py`, `authorship.py` | **Verified Work Mutation:** ย้าย `investigation_packet(create)` คู่ `proposal_apply` เสมอ, บังคับ Round-Trip Test (TS write → Python read) เพื่อการันตี rollback |
 | **Tier 4** | `collection.py`, `sources/{local_git,local_directory,github_api,notebooks,pdfs,changes}.py`, `resume.py` (`render`) | **Collectors & Decoupled Resume:** คง `resume_render(action="render")` เป็น optional external runner (`rendercv` / Typst) เพื่อไม่ให้บวม Core Bundle |
+
+---
+
+### 5.1 คู่มือการ Migrate ราย Module (How-To เพื่อให้ Compatible 100% กับ Python Version)
+
+#### Tier 0 — Foundation & Parity Kernel
+
+1. **`src/tracefolio/contracts/*.py` + `errors.py` → `src/contracts/*.ts` + `src/errors.ts`**
+   - **How-To (Compatibility):**
+     - แปลง Pydantic `StrictModel` (`extra="forbid"`) เป็น Zod `.strict()` ทุก schema และรักษา default values ให้ครบทุก field (เช่น `schema_version: "1.0.0"`, `language: "en"`, `cells: []`, `redactions: []`, `normalization: null`) เพราะ Pydantic `model_dump(mode="json")` รวม field ค่า default ลง JSON ก่อนคำนวณ hash
+     - รักษา format เวลา UTC (`Utc`) ให้ลงท้ายด้วย `Z` เสมอ (`YYYY-MM-DDTHH:MM:SS.ffffffZ` สำหรับ `utcNow()`, ระดับวินาทีสำหรับ `toUtc()`)
+     - คง `TracefolioError(code, safeMessage, exitCode)` ให้ชื่อ error code (`evidence_integrity`, `privacy_policy_changed`, `stale_proposal`, `project_locked`, `keyring_unavailable` ฯลฯ) และ `exitCode` ตรงกับของเดิม 100% เพื่อไม่ให้ `skills/*.md` ตีความผิด
+   - **Verify:** รัน validate JSON fixture ทุกไฟล์จาก `tests/` ของ Python ทั้งเคส valid และ invalid
+
+2. **`src/tracefolio/sources/base.py` (`canonical`, `digest`, `evidence_storage_dict`) → `src/canonical.ts`**
+   - **How-To (Compatibility):**
+     - เขียน `canonicalJson(value)` เองแทน `JSON.stringify()`: เรียง key แบบ recursive ด้วย **Unicode code-point comparison** (`codePointAt`, ไม่ใช้ `Array.sort()` ที่เรียงแบบ UTF-16), ไม่ escape non-ASCII (`ensure_ascii=False`), ใช้ separator `","` และ `":"` ไม่มีช่องว่าง, และ serialize `BigInt` เป็นตัวเลขดิบไม่ใส่เครื่องหมายคำพูด
+     - เขียน `pythonDefaultJsonDumps(value)` แยกไว้เฉพาะสำหรับสูตรที่ใช้ `json.dumps()` ค่าเริ่มต้นของ Python (`separators=(", ", ": ")` และ `ensure_ascii=True` ที่แปลงอักขระ `>= 0x80` เป็น `\uXXXX`)
+     - ใน `evidenceStorageDict()`: ตัด `supersedes_evidence_id` ออกเมื่อเป็น `null` เพื่อให้ hash ตรงกับ pre-v0.2.3 records และใน `readEvidence()` รองรับ `_LEGACY_EVIDENCE_OMITTABLE_DEFAULTS = { supersedes_evidence_id: null, evidence_type: "code" }`
+   - **Verify:** Test A2 & B1 — Python เขียน legacy + Unicode evidence → TS อ่าน/re-hash ผ่าน และ TS เขียน → Python `read_evidence()` ผ่าน
+
+3. **`src/tracefolio/privacy.py` → `src/privacy.ts`**
+   - **How-To (Compatibility):**
+     - แปลง inline regex flags ของ Python (`(?im)`, `(?i)`) เป็น JS RegExp flags (`/gim`, `/gi`) ครบทั้ง 8 patterns (`credential`, `url`, `email`, `absolute_path` Windows/POSIX/UNC, `private_ip`) และเรียง literal redactions ตามความยาวจากมากไปน้อยก่อนแทนที่ด้วย `[PRIVATE_VALUE]` (ใช้ callback `() => "[PRIVATE_VALUE]"` เพื่อกันอักขระพิเศษ `$` ของ JS `String.replace`)
+     - คืน `redactions` แบบ unique + เรียงตาม Unicode code-point
+     - พอร์ต `safe_relative()`, `mandatory_allowed()`, `_match()` (รวมการขยาย `**/` และ `/**/` แบบ `fnmatchcase`), `resolve_allowed_path()` (ตรวจ symlink escape ด้วย `fs.lstatSync` + `fs.realpathSync`), และ `secure_private_root()` (`chmod 0o700` บน POSIX, สร้างตรงบน Windows)
+   - **Verify:** Test A6 — เทียบ `(text, redactions)` กับ Python `sanitize_text()` ครบทุก pattern + ภาษาไทย/Unicode ต้องตรงทุกตัวอักษร
+
+4. **`src/tracefolio/workspace.py` (Read & Config Resolution) → `src/workspace.ts` + `src/fingerprints.ts`**
+   - **How-To (Compatibility):**
+     - คำนวณ `policy.epoch` ด้วย `"redaction-v2-" + sha256(pythonDefaultJsonDumps(sortedExtraRedactions))` **ห้ามใช้ `JSON.stringify()` ตรง ๆ** มิฉะนั้นจะพังด้วย `privacy_policy_changed` เมื่อมี `redact_values` ≥ 2 ค่าหรือมีอักขระภาษาไทย (R2)
+     - normalize `root_path` ด้วย `fs.realpathSync.native()` ให้ได้รูป path ตรงกับ `Path.resolve()` ของ Python (บน Windows ต้องคง drive letter case และ backslash ให้ตรงกัน) เพราะค่า `locator` ถูกนำไปคำนวณ `source_fingerprint`
+     - คง logic `source_fingerprint()` และ `project_fingerprint()` รวมถึงการตัด `collection_mode == "commits"` (เมื่อ `include_default_mode=False`) และตัด `measurement_paths` เมื่อว่าง
+   - **Verify:** Test A1 & A3 — `policy.epoch`, `source_fingerprint`, และ `project_fingerprint` ตรงกับ Python 100%
+
+5. **`src/tracefolio/state.py` → `src/state.ts`**
+   - **How-To (Compatibility):**
+     - **Lossless 64-bit Integer Parsing (R10):** ใช้ `Node >= 22 LTS` อ่านไฟล์ JSON ด้วย `JSON.parse(text, reviver)` ที่ตรวจ `context.source` เพื่อเก็บจำนวนเต็มเกิน `Number.MAX_SAFE_INTEGER` (เช่น `cursor.file_stats` `st_mtime_ns` 19 หลัก) เป็น `BigInt` และเขียนกลับด้วย `canonicalJson()` ไม่ให้ถูกปัดเศษ
+     - **Atomic Write:** เขียนไฟล์ชั่วคราวด้วย `fs.openSync(tmp, "wx", 0o600)` → `writeSync` (`canonicalJson + "\n"`) → `fsyncSync` → `closeSync` → `fs.renameSync(tmp, target)`
+     - **Shared Directory Lock:** ใช้ `fs.mkdirSync(lockPath)` (ห้ามใส่ `{ recursive: true }`) และตรวจ `EEXIST` → โยน `TracefolioError("project_locked", ..., 3)` เพื่อให้ล็อกร่วมกับ Python ได้จริง
+   - **Verify:** Test A5, B3, B4 — `st_mtime_ns` 19 หลักไม่เพี้ยนหลัง round-trip และ shared lock ชนกันได้ทั้ง 2 ทิศทาง
+
+---
+
+#### Tier 1 — Read-Only Inspection & Layout Tools
+
+6. **`src/tracefolio/portfolio.py` → `src/portfolio.ts`**
+   - **How-To (Compatibility):**
+     - อ่าน `CURRENT` เพียงครั้งเดียวต่อโปรเจกต์แล้วส่ง `ledger` เดียวกันเข้า `store.current()` และ `effectiveWorks()` เพื่อกัน race condition ระหว่าง revision
+     - ตรวจ `validProjectFingerprints(config, route).has(ledger.route_fingerprint)` ให้ตรงกับ Python เป๊ะ เพื่อไม่ให้ผลงานสถานะ `user_reviewed` ถูก downgrade เป็น `unreviewed` (`route_changed`)
+     - รักษาโครงสร้าง projection ของ `brief_portfolio()` (ตัด historical provenance ออก, คง `skills` ที่ sorted, `metrics` array, `review_status`, `analysis_status`)
+   - **Verify:** Test A4 + Shadow Diff (`TRACEFOLIO_SHADOW_VERIFY=1`) เทียบ JSON output ของ `portfolio_summarize(view="brief"|"full")` กับ Python ต้อง diff = 0
+
+7. **`src/tracefolio/status.py` → `src/status.ts`**
+   - **How-To (Compatibility):**
+     - ย้ายโหมด `check_updates=False` ก่อน โดยคงลำดับ priority ของ `decisions` (`blocked/collection_required` → `analyze/pending_evidence` → `blocked/source_incomplete` หรือ `analyze/review_required` → `missing/no_generation` → `missing/configured_work_missing` → `blocked/explicit_review_required` → `reuse`) และนิยาม `source_is_settled()` (`PERMANENT_CONTENT_ERRORS`) ให้ตรงกัน 100%
+     - ในช่วง Hybrid Phase 1–2 หากถูกเรียกด้วย `check_updates=True` ให้ Router proxy ไป Python Sidecar จนกว่า Tier 4 Collectors จะย้ายเสร็จ
+   - **Verify:** Shadow Diff บนโปรเจกต์ทั้งสถานะ `reuse`, `analyze`, `missing`, และ `blocked`
+
+8. **`src/tracefolio/resume.py` (`get_profile`, `check_layout`) → `src/resume.ts` + `src/png_layout.ts`**
+   - **How-To (Compatibility):**
+     - `get_profile`: อ่าน `~/.tracefolio/profile.yaml` ด้วย `yaml` pure-JS พร้อม symlink guard (`reject_links`)
+     - `check_layout`: พอร์ต `_decode_png_stdlib` มาใช้ `node:zlib` (`inflateSync`) + unfiltering (None/Sub/Up/Average/Paeth) + grayscale luminance formula `(77*r + 150*g + 29*b) >> 8` + threshold `245` และเกณฑ์ margin/ratio เดียวกับ Python (`min_margin_in=0.32`, `max_top_margin_in=0.50`, `max_bottom_to_top_ratio=1.45`, `max_vertical_delta_in=0.22`) — ไม่ต้องใช้ native image library
+   - **Verify:** Test A7 — เปรียบเทียบค่าทุก field (`top_px..right_px`, `top_in..right_in`, `bottom_to_top_ratio`, `status`) กับ Python `check_resume_layout()` ต้องตรงกัน 100%
+
+---
+
+#### Tier 2 — Auth & Workspace Config Writes
+
+9. **`src/tracefolio/auth/github_oauth.py` → `src/keyring.ts` + `src/github_oauth.ts`**
+   - **How-To (Compatibility):**
+     - **ย้าย `github_auth_start`, `github_auth_complete`, `github_auth_status` พร้อมกันทั้งชุด** เพราะ `_PENDING_FLOWS` อยู่ใน memory ของ process
+     - คงสูตร service name: `tracefolio-github-oauth` หรือ `tracefolio-github-oauth-<sha256(TRACEFOLIO_HOME)[:12]>` และ keys `access_token`, `token_scopes` (serialize scopes ด้วย `pythonDefaultJsonDumps(sortedUniqueScopes)`)
+     - **Zero-Native-Addon OS Keyring Adapter (พิสูจน์แล้วบน GitHub Actions 3 OS):**
+       - **Windows:** เรียก `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"` พร้อม Win32 `Advapi32.dll` (`CredReadW`/`CredWriteW`/`CredDeleteW`) เข้ารหัส **UTF-16LE** และจำลอง compound target `username@service` ของ `WinVaultKeyring` (ส่ง request เป็น Base64 JSON ผ่าน `stdin` เท่านั้น + ทำ **Batch Read** และ **In-Memory Session Cache** ใน MCP server)
+       - **macOS:** ใช้ `/usr/bin/security -i` ส่งคำสั่งผ่าน `stdin` ด้วย **single quotes**, ใช้ **delete-before-add** + `-T /usr/bin/security` (เลี่ยง `-U` ACL prompt), ใส่ **fail-fast timeout `4s`** ป้องกันค้างเมื่อเจอ legacy Python-owned Keychain item, และใน `deleteToken()` เรียก `deletePassword()` ตรง ๆ โดยไม่ pre-read
+       - **Linux:** ใช้ `secret-tool` (`lookup`/`store` ผ่าน `stdin`/`clear`) ด้วย attribute `service` และ `username` ตรงกับ `SecretStorage` ของ Python
+     - คงลำดับ `GITHUB_TOKEN` → `GH_TOKEN` → OS Keyring และห้ามคืน raw token ออกทาง MCP response/log/error เด็ดขาด
+   - **Verify:** Test K1–K7 บน GitHub Actions 3-OS Matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`)
+
+10. **`src/tracefolio/workspace.py` (Write paths) + `resume.py` (`save_profile`) → `src/workspace.ts` + `src/resume.ts`**
+    - **How-To (Compatibility):**
+      - ใช้ directory lock `~/.tracefolio/.workspace.lock` และ atomic write (`tmp` + `fsync` + `rename`) เหมือน Python
+      - ตรวจ path guards ให้ครบ: absolute path, ห้ามเป็น drive root/home root, ห้าม overlap กับ `~/.tracefolio/`, ตรวจ symlink/junction escape, และรองรับ `reset_state_on_policy_change=True` (archive `state/` เป็น `state-archived-<12hex>`)
+      - `save_profile`: รองรับทั้ง YAML string และ object, validate ว่าเป็น mapping, เขียนแบบ atomic mode `0600`
+    - **Verify:** TS รัน `source_connect_github` / `source_connect_directory` / `source_manage` → Python `Workspace.open().resolve_config()` อ่านต่อได้โดยไม่ error และได้ `policy.epoch` + `route_fingerprint` ตรงกัน
+
+---
+
+#### Tier 3 — Verified Evidence & Work Mutation Engine
+
+11. **`src/tracefolio/editing.py` → `src/editing.ts`**
+    - **How-To (Compatibility):**
+      - ทุก mutation (`add_evidence`, `update_evidence`, `retract_evidence`, `amend_work`, `review_work`, `reopen_work`, `remove_work`) ต้องถือ `store.lock(project_id)`, สร้าง **Generation ใหม่ (`gen-<uuid>`, `record_revision + 1`) โดยห้ามแก้ไฟล์ใน Generation เดิม**, และบันทึก `edit_history`
+      - ตรวจ invariants ให้ครบ: ห้าม reference retracted/foreign evidence, `Claim.metric` ต้องอ้างอย่างน้อย 1 `measurement` หรือ `user_note` evidence, `update_evidence` ใช้ได้เฉพาะ `origin == "user_note"`, และ `retract_evidence` ต้องลบ dangling refs + downgrade `review_status` ของงานที่กระทบเป็น `unreviewed`
+    - **Verify:** Test B1 & B2 (Round-Trip: Python สร้าง Gen 1 `user_reviewed` → TS `add_evidence` + `amend_work` สร้าง Gen 2 → Python `read_state()` + `current()` + `summarize_portfolio()` อ่านผ่าน 100% และ Gen 1 ยังอยู่ครบ)
+
+12. **`src/tracefolio/investigation.py` + `semantic.py` + `proposals.py` → `src/investigation.ts` + `src/semantic.ts` + `src/proposals.ts`**
+    - **How-To (Compatibility):**
+      - **ย้ายคู่กันใน Wave เดียวเสมอ** เพราะ `proposal_apply` ตรวจสอบ `packet_digest` (`digest(packet without packet_id/packet_digest)`), `packet_id == "packet-" + packet_digest[:24]`, และ `proposal_digest` ที่สร้างจาก `investigation_packet(create)`
+      - รักษา alias mapping (`e1..eN` สำหรับ evidence ใน packet, `p1..pM` สำหรับ prior refs) และ `analyzed_evidence_ids == ["*"]` wildcard resolution
+      - บังคับให้ LLM proposal ทุกชิ้นที่ publish ผ่าน `proposal_apply` มี `review_status = "unreviewed"` เสมอ และ sanitize/reject strings ที่มี secret (`unsafe_proposal_content`)
+      - สำหรับ `semantic.py`: พอร์ต regex extractor ของทุกภาษา (Go, TS/JS, Java, Proto, SQL, YAML, Markdown) และใช้ `_PY_FALLBACK` regex สำหรับไฟล์ `.py` (แทน `ast.parse` ของ Python — ไม่กระทบ historical evidence เพราะ `semantic_map` อยู่เฉพาะใน packet ชั่วคราว)
+    - **Verify:** TS สร้าง packet → apply proposal สร้าง Gen ใหม่ → Python `StateStore.read_packet()`, `read_state()`, และ `current()` ผ่าน validation 100%
+
+13. **`src/tracefolio/authorship.py` → `src/authorship.ts`**
+    - **How-To (Compatibility):**
+      - เป็นโมดูล Read-Only ที่ใหญ่ที่สุด (1,670 บรรทัด) — พอร์ต regex AI-assistant trailers (`_COAUTHOR_RE`, `_AI_EMAIL_PATTERNS`, `_AI_NAME_PATTERNS`), `_LOW_SIGNAL_BASENAMES`, `component_key()`, `classify_commit_attribution()`, และ two-layer component + work/claim audit rules ให้ตรงตามสเปกเดิม
+      - เก็บไว้หลัง Python Sidecar ใน Wave 2A–2B จนกว่า Golden Fixture Parity Test บน solo repo, team repo, AI-assisted commits, และ merge commits จะได้ `AuthorshipAuditReport` JSON ตรงกับ Python 100%
+    - **Verify:** รันเทียบ `portfolio_summarize(include_authorship_audit=True)` ระหว่าง Python vs TS บนชุด synthetic repos ใน `tests/test_authorship.py`
+
+---
+
+#### Tier 4 — Evidence Collectors & Decoupled Resume Renderer
+
+14. **`src/tracefolio/collection.py` + `sources/changes.py` → `src/collection.ts` + `src/sources/changes.ts`**
+    - **How-To (Compatibility):**
+      - รักษา `source_fingerprint()`, `project_fingerprint()`, `fast_path_hit`, `source_is_settled()`, และ `_meaningful(state)` (ตัด `cursor.observed_at` ออกตอนเทียบว่า state เปลี่ยนจริงหรือไม่)
+      - ใน `changes.ts`: สร้าง unified diff ให้ตรงกับ Python `difflib.unified_diff(..., fromfile="before", tofile="after", n=1)` (context 1 บรรทัด, header `--- before\n+++ after\n`), คงรูปแบบ payload `"{message}\nchange: {detail}\n"` และ `"intermediate change; net diff at {last.sha}"`, และแยก group ของ `.ipynb` ตาม `(path, sha)` เพื่อให้ cell provenance ตรงเดิม
+    - **Verify:** Collect repo สังเคราะห์เดียวกันด้วย Python และ TS → `evidence_id`, `cursor`, และ `coverage` ต้องตรงกัน
+
+15. **`src/tracefolio/sources/local_git.py` → `src/sources/local_git.ts`**
+    - **How-To (Compatibility):**
+      - เรียก `git` CLI ด้วย `execFileSync("git", ["--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-c", "diff.external=", "-c", "core.quotepath=false", "-C", locator, ...args])` และล้าง env `GIT_*` ทั้งหมดแล้วตั้ง `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` (หรือ `NUL` บน Windows), `GIT_TERMINAL_PROMPT=0`
+      - ตรวจ symlink blob (`120000` จาก `ls-tree`) → โยน `symlink_not_followed` และตรวจ repo root (`rev-parse --show-toplevel`) ให้ตรงเดิม
+    - **Verify:** รัน test suite เทียบกับ `tests/test_local_sources.py` (ทั้ง `commits` mode, `snapshot` mode, merge commits, และ rename handling)
+
+16. **`src/tracefolio/sources/local_directory.py` → `src/sources/local_directory.ts`**
+    - **How-To (Compatibility):**
+      - **R10 Critical:** อ่าน mtime ด้วย `fs.statSync(target, { bigint: true }).mtimeNs` (`BigInt`) และเก็บ `[mtimeNs, BigInt(size)]` ใน `cursor.file_stats` เพื่อให้เทียบกับค่าเดิมของ Python ได้ตรงทุกหลัก และคง `_RACY_MARGIN_NS = 2_000_000_000n`
+      - เดินโฟลเดอร์แบบไม่ตาม symlink/junction (`fs.lstatSync().isSymbolicLink()` + ตรวจ Windows reparse point / `realpathSync`) และเรียง path ด้วย Unicode code-point order
+    - **Verify:** Python collect โฟลเดอร์ → TS `portfolio_status(check_updates=True)` ต้องได้ `"status": "unchanged"` (0 false changes) และเมื่อแก้ 1 ไฟล์ต้อง detect ได้ตรงไฟล์นั้นไฟล์เดียว
+
+17. **`src/tracefolio/sources/github_api.py` → `src/sources/github_api.ts`**
+    - **How-To (Compatibility):**
+      - ใช้ Node built-in `fetch` พร้อม headers `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `Authorization: Bearer <token>` (จาก Keyring session cache / env)
+      - รักษา public-first guard (`github_not_public` เมื่อ `visibility != "private"` และ repo เป็น private), response byte budget `16 MiB`, rate-limit detection (`429` หรือ `403` + `x-ratelimit-remaining == "0"` พร้อม `retry_after`), และ missing-patch reconstruction
+    - **Verify:** พอร์ตเคส mocked transport ทั้งหมดจาก `tests/test_github_source.py`
+
+18. **`src/tracefolio/sources/notebooks.py` + `sources/pdfs.py` → `src/sources/notebooks.ts` + `src/sources/pdfs.ts`**
+    - **How-To (Compatibility):**
+      - `notebooks.ts`: Pure JSON parsing, เลือกเฉพาะ `cell_type` ใน `{"code", "markdown"}`, เข้ารหัส `sha256` ของ `source` ต่อ cell, format `# notebook-source-v1 cell {index} ({kind})\n{source}\n`, และคง `filter_changed_cells()` — ตรงกับ Python 100%
+      - `pdfs.ts`: ใช้ pure-JS extractor (`unpdf` / workerless `pdfjs-dist`), format `# pdf-text-v1 page {idx}\n{extracted}\n`, truncation marker `\n# [pdf-text-v1 truncated to byte budget]\n`, และ error codes (`pdf_encrypted`, `invalid_pdf`, `pdf_no_extractable_text`) — **กฎป้องกัน R5 Drift:** ห้าม re-collect source ที่ settled แล้วใน `cursor` เพื่อไม่ให้ PDF เดิมถูกออก `evidence_id` ซ้ำ
+    - **Verify:** พอร์ตเคสจาก `tests/test_measurement_and_pdf.py` (ตรวจ notebook digest ตรง 100% และ PDF encrypted/empty/truncated คืน error code เดิมครบ)
+
+19. **`src/tracefolio/resume.py` (`render_resume`) → Decoupled Optional External Runner**
+    - **How-To (Compatibility):**
+      - ไม่มัดรวม `rendercv[full]` ลงใน Core TS Bundle (เพื่อคงขนาด bundle เล็กและไม่ต้องลง Python/`uv` สำหรับ Core 13 Tools)
+      - Validate RenderCV YAML (`cv` top-level key, `design.page.size == page_size`, `audit_design_spacing()` hard ceilings), เขียน `~/.tracefolio/resumes/Resume-<slug>/resume.yaml`, ลบไฟล์ `.png/.pdf/.typ` เก่า, แล้วเรียก external runner (`rendercv render ...` หากติดตั้งไว้ หรือเสนอคำสั่งติดตั้ง / รองรับ Typst standalone binary ในระยะถัดไป) จากนั้นเรียก `png_layout.ts` ตรวจ 1-page symmetry
+    - **Verify:** รันเคสจาก `tests/test_resume_layout_checker.py` ด้วย mock runner + verify spacing audit warnings ตรงกับ Python 100%
 
 ---
 
