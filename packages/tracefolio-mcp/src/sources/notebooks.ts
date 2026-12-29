@@ -9,6 +9,25 @@ export interface NotebookSource {
   readonly cells: CellProvenance[];
 }
 
+function isWellFormedString(value: string): boolean {
+  const candidate = value as string & { isWellFormed?: () => boolean };
+  if (typeof candidate.isWellFormed === "function") {
+    return candidate.isWellFormed();
+  }
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) return false;
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function normalizeNotebook(rawJson: string): NotebookSource {
   try {
     const doc: unknown = JSON.parse(rawJson);
@@ -35,8 +54,8 @@ export function normalizeNotebook(rawJson: string): NotebookSource {
       if (Array.isArray(source) && source.every((s) => typeof s === "string")) {
         source = (source as string[]).join("");
       }
-      if (typeof source !== "string") {
-        throw new TypeError("Notebook cell source must be string or string[]");
+      if (typeof source !== "string" || !isWellFormedString(source)) {
+        throw new TypeError("Notebook cell source must be well-formed string or string[]");
       }
       const hashed = createHash("sha256").update(Buffer.from(source, "utf8")).digest("hex");
       cells.push({ cell_index: index, cell_type: kind, source_digest: hashed });
@@ -79,7 +98,12 @@ export async function normalizeText(
     buf[2] === 0xfe &&
     buf[3] === 0xff;
 
-  if ((startsUtf16Le || startsUtf16Be) && !startsUtf32Le && !startsUtf32Be) {
+  if (
+    (startsUtf16Le || startsUtf16Be) &&
+    !startsUtf32Le &&
+    !startsUtf32Be &&
+    (fullContent || buf.byteLength <= maximum * 2 + 2)
+  ) {
     try {
       const decoder = new TextDecoder(startsUtf16Le ? "utf-16le" : "utf-16be", {
         fatal: true,

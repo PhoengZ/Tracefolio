@@ -210,6 +210,73 @@ test("normalizePdf enforces raw budget, text truncation, and fullContent bypass"
   assert.ok(full.includes("Page 8: Measured throughput 500 req/s"));
 });
 
+test("normalizePdf stops page extraction early once byte budget is exceeded", async () => {
+  // Build a 4-page PDF where pages 1-3 are valid text (> 180 bytes total)
+  // and page 4 has an invalid /Parent / broken stream reference that fails if visited.
+  const escapePdfStr = (s: string): string =>
+    s.replaceAll("\\", "\\\\").replaceAll("(", "\\(").replaceAll(")", "\\)");
+  const goodPages = [
+    "Page 1: Measured throughput 500 req/s on held-out cases",
+    "Page 2: Measured latency 12.4 ms on held-out cases",
+    "Page 3: Measured accuracy 94.2% on held-out cases",
+  ];
+  const objects: Buffer[] = [
+    Buffer.from("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n", "ascii"),
+    Buffer.from("2 0 obj << /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R] /Count 4 >> endobj\n", "ascii"),
+    Buffer.from("3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n", "ascii"),
+  ];
+  for (let i = 0; i < goodPages.length; i++) {
+    const pageNum = 4 + i * 2;
+    const contentNum = pageNum + 1;
+    const stream = Buffer.from(`BT /F1 12 Tf 72 720 Td (${escapePdfStr(goodPages[i])}) Tj ET`, "latin1");
+    objects.push(
+      Buffer.from(
+        `${pageNum} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentNum} 0 R >> endobj\n`,
+        "ascii",
+      ),
+    );
+    objects.push(
+      Buffer.concat([
+        Buffer.from(`${contentNum} 0 obj << /Length ${stream.byteLength} >> stream\n`, "ascii"),
+        stream,
+        Buffer.from("\nendstream endobj\n", "ascii"),
+      ]),
+    );
+  }
+  // Object 10 is NOT a valid Page dictionary (triggers error if page 4 is fetched)
+  objects.push(Buffer.from("10 0 obj null endobj\n", "ascii"));
+
+  const chunks: Buffer[] = [Buffer.from("%PDF-1.4\n", "ascii")];
+  let offset = chunks[0].byteLength;
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(offset);
+    chunks.push(obj);
+    offset += obj.byteLength;
+  }
+  const xrefPos = offset;
+  let xref = `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    xref += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  xref += `trailer << /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  chunks.push(Buffer.from(xref, "ascii"));
+  const adversarialPdf = Buffer.concat(chunks);
+
+  // Confirm page 4 would indeed fail under fullContent: true
+  await assert.rejects(
+    () => normalizePdf(adversarialPdf, LimitsSchema.parse({}), { fullContent: true }),
+    (err: unknown) => err instanceof TracefolioError && err.code === "invalid_pdf",
+  );
+
+  // Under small max_text_file_bytes, extraction MUST stop before page 4 and match exact truncation
+  const smallLimits = LimitsSchema.parse({ max_text_file_bytes: 180 });
+  const [truncated, meta] = await normalizePdf(adversarialPdf, smallLimits);
+  assert.deepEqual(meta, { normalization: "pdf-text-v1" });
+  const expectedFull = goodPages.map((t, i) => `# pdf-text-v1 page ${i + 1}\n${t}\n`).join("\n");
+  assert.equal(truncated, truncatePdfUtf8(expectedFull, 180));
+});
+
 test("normalizePdf maps encrypted, malformed, and empty-text PDFs to exact TracefolioError codes", async () => {
   const limits = LimitsSchema.parse({});
 
@@ -331,6 +398,8 @@ test("normalizeNotebook rejects malformed structures with invalid_notebook", () 
     JSON.stringify({ cells: [{ cell_type: "code", source: null }] }),
     JSON.stringify({ cells: [{ cell_type: "code", source: [123] }] }),
     JSON.stringify({ cells: [{ cell_type: "code", source: 42 }] }),
+    '{"cells":[{"cell_type":"code","source":"\\ud800"}]}',
+    '{"cells":[{"cell_type":"markdown","source":["ok","\\udfff"]}]}',
   ];
   for (const input of badInputs) {
     assert.throws(
@@ -338,6 +407,9 @@ test("normalizeNotebook rejects malformed structures with invalid_notebook", () 
       (err: unknown) => err instanceof TracefolioError && err.code === "invalid_notebook" && err.exitCode === 3,
     );
   }
+  // Valid surrogate pair (emoji 🚀) must still succeed
+  const validPair = normalizeNotebook('{"cells":[{"cell_type":"code","source":"\\ud83d\\ude80"}]}');
+  assert.equal(validPair.text, "# notebook-source-v1 cell 0 (code)\n🚀\n");
 });
 
 test("normalizeText handles PDF delegation, UTF-8-SIG, UTF-16LE/BE BOM, UTF-32 rejection, binary NUL, and budgets", async () => {
@@ -398,6 +470,16 @@ test("normalizeText handles PDF delegation, UTF-8-SIG, UTF-16LE/BE BOM, UTF-32 r
     (err: unknown) =>
       err instanceof TracefolioError && err.code === "content_budget_or_binary" && err.exitCode === 3,
   );
+
+  // Oversized UTF-16LE file (> maximum * 2 + 2) rejected without decoding, bypassed when fullContent=true
+  const bigUtf16Le = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("a".repeat(100), "utf16le")]);
+  await assert.rejects(
+    () => normalizeText(bigUtf16Le, "big16.txt", smallLimits),
+    (err: unknown) =>
+      err instanceof TracefolioError && err.code === "content_budget_or_binary" && err.exitCode === 3,
+  );
+  const [fullUtf16] = await normalizeText(bigUtf16Le, "big16.txt", smallLimits, { fullContent: true });
+  assert.equal(fullUtf16, "a".repeat(100));
 
   // Notebook with huge output fits in max_notebook_bytes and normalizes within max_text_file_bytes
   const nbBigOut = Buffer.from(
@@ -677,9 +759,46 @@ test("collectDeltas handles rate-limit aborts, retryAfter limitations, and root-
   };
 
   const limitations: string[] = [];
-  const res = await collectDeltas(req, changes, read, limitations);
+  const stderrLines: string[] = [];
+  let stdoutWrites = "";
+  const origStderr = process.stderr.write.bind(process.stderr);
+  const origStdout = process.stdout.write.bind(process.stdout);
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    stderrLines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as typeof process.stderr.write;
+  process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+    stdoutWrites += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stdout.write;
+
+  let res: Awaited<ReturnType<typeof collectDeltas>>;
+  try {
+    res = await collectDeltas(req, changes, read, limitations);
+  } finally {
+    process.stderr.write = origStderr;
+    process.stdout.write = origStdout;
+  }
+
+  assert.equal(stdoutWrites, "");
   assert.deepEqual(limitations, ["github_rate_limited", "retry_after_seconds:42"]);
   assert.deepEqual([...res.retry].sort(), ["r3", "r4"]);
   assert.equal(res.records.length, 2);
   assert.ok(res.records[1].payload.includes("no net text change: r1..r2\n"));
+  const abortLogs = stderrLines
+    .join("")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.ok(
+    abortLogs.some(
+      (entry) =>
+        entry.module_name === "doc_parsers" &&
+        entry.log_level === "WARN" &&
+        entry.action === "collect_deltas_aborted" &&
+        entry.error_code === "github_rate_limited",
+    ),
+    `Expected collect_deltas_aborted structured WARN log on stderr, got: ${JSON.stringify(abortLogs)}`,
+  );
 });
