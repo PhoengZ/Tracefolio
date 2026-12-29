@@ -1,8 +1,11 @@
 import { compareCodePoints } from "../canonical.js";
 import type { CellProvenance, EvidenceRecord } from "../contracts/evidence.js";
 import { TracefolioError } from "../errors.js";
+import { createLogger } from "../logger.js";
 import { makeEvidence, type MakeEvidenceOptions, type SourceRequest } from "./base.js";
 import { filterChangedCells } from "./notebooks.js";
+
+const logger = createLogger("doc_parsers");
 
 export interface FileChange {
   readonly sha: string;
@@ -88,19 +91,23 @@ class SequenceMatcher {
     let j2len = new Map<number, number>();
 
     for (let i = alo; i < ahi; i++) {
-      const newj2len = new Map<number, number>();
       const indices = b2j.get(a[i]);
-      if (indices) {
-        for (const j of indices) {
-          if (j < blo) continue;
-          if (j >= bhi) break;
-          const k = (j2len.get(j - 1) ?? 0) + 1;
-          newj2len.set(j, k);
-          if (k > bestsize) {
-            besti = i - k + 1;
-            bestj = j - k + 1;
-            bestsize = k;
-          }
+      if (!indices) {
+        if (j2len.size > 0) {
+          j2len = new Map<number, number>();
+        }
+        continue;
+      }
+      const newj2len = new Map<number, number>();
+      for (const j of indices) {
+        if (j < blo) continue;
+        if (j >= bhi) break;
+        const k = (j2len.get(j - 1) ?? 0) + 1;
+        newj2len.set(j, k);
+        if (k > bestsize) {
+          besti = i - k + 1;
+          bestj = j - k + 1;
+          bestsize = k;
         }
       }
       j2len = newj2len;
@@ -391,6 +398,7 @@ export async function collectDeltas(
           retry.add(item.sha);
         }
         if (error.code === "github_rate_limited" || error.code === "github_unavailable") {
+          logger.warn("collect_deltas_aborted", error.code);
           for (let rest = index + 1; rest < grouped.length; rest++) {
             for (const item of grouped[rest]) {
               retry.add(item.sha);

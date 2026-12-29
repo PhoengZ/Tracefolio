@@ -258,6 +258,8 @@ def test_notebooks_normalize_text_and_filter_changed_cells_parity():
         json.dumps({"cells": [42]}),
         json.dumps({"cells": [{"cell_type": "code", "source": None}]}),
         json.dumps({"cells": [{"cell_type": "code", "source": ["ok", 123]}]}),
+        '{"cells":[{"cell_type":"code","source":"\\ud800"}]}',
+        '{"cells":[{"cell_type":"markdown","source":["ok","\\udfff"]}]}',
     ]
 
     py_nb_valid = [

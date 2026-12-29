@@ -90,6 +90,12 @@ export async function normalizePdf(
       verbosity: 0,
       disableFontFace: true,
       useSystemFonts: true,
+      useWasm: false,
+      disableAutoFetch: true,
+      disableStream: true,
+      disableRange: true,
+      isOffscreenCanvasSupported: false,
+      isImageDecoderSupported: false,
     });
   } catch (error) {
     if (isPasswordError(error)) {
@@ -112,6 +118,7 @@ export async function normalizePdf(
       throw new TracefolioError("pdf_encrypted", "Encrypted PDF cannot be extracted.", 3);
     }
 
+    let accumulatedBytes = 0;
     for (let idx = 1; idx <= pdf.numPages; idx++) {
       const page = await pdf.getPage(idx);
       try {
@@ -121,7 +128,15 @@ export async function normalizePdf(
           .join("");
         const extracted = rawPageText.replaceAll("\x00", "").trim();
         if (extracted) {
-          pages.push(`# pdf-text-v1 page ${idx}\n${extracted}\n`);
+          const entry = `# pdf-text-v1 page ${idx}\n${extracted}\n`;
+          if (pages.length > 0) {
+            accumulatedBytes += 1;
+          }
+          accumulatedBytes += Buffer.byteLength(entry, "utf8");
+          pages.push(entry);
+          if (!fullContent && accumulatedBytes > limits.max_text_file_bytes) {
+            break;
+          }
         }
       } finally {
         page.cleanup();
