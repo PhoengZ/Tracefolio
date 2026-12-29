@@ -774,3 +774,254 @@ test("LocalDirectoryProvider writes zero bytes to stdout across normal and error
     assert.equal(stdoutWrites, "");
   });
 });
+
+// ============================================================================
+// Security & Concurrency Hardening Tests (Audit Findings 1-4)
+// ============================================================================
+
+test("collectSource confines directoryMtimeBounds and ignores path traversal or junction entries in tampered cursor inventory", async () => {
+  await withTempDir(async (base) => {
+    const root = path.join(base, "root");
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    const insideFile = path.join(root, "inside.py");
+    const outsideFile = path.join(base, "outside.txt");
+    const escapedFile = path.join(outside, "escape.py");
+
+    fs.writeFileSync(insideFile, "x = 1\n", "utf8");
+    fs.writeFileSync(outsideFile, "external secret\n", "utf8");
+    fs.writeFileSync(escapedFile, "escaped secret\n", "utf8");
+
+    // Set distinctive external timestamps much earlier than insideFile
+    fs.utimesSync(insideFile, 1_762_000_000, 1_762_000_000); // 2025-11-01T12:26:40Z
+    fs.utimesSync(outsideFile, 1_577_836_800, 1_577_836_800); // 2020-01-01T00:00:00Z
+    fs.utimesSync(escapedFile, 1_546_300_800, 1_546_300_800); // 2019-01-01T00:00:00Z
+
+    fs.symlinkSync(
+      outside,
+      path.join(root, "escape_dir"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const req = makeRequest(root, { includePaths: ["**/*.py"] });
+    const insideHash = createHash("sha256").update("x = 1\n", "utf8").digest("hex");
+
+    // Tampered resumed cursor whose inventory includes traversal + junction paths
+    const tamperedCursor = SourceCursorSchema.parse({
+      target: "sha256:tampered",
+      pending: [],
+      verification_pending: [],
+      inventory: {
+        "inside.py": insideHash,
+        "../outside.txt": "deadbeef",
+        "escape_dir/escape.py": "cafebabe",
+      },
+      baseline: {},
+    });
+
+    const res = await new LocalDirectoryProvider().collectSource(req, tamperedCursor);
+    assert.equal(res.cursor.first_activity_at, "2025-11-01T12:26:40Z");
+    assert.equal(res.cursor.last_activity_at, "2025-11-01T12:26:40Z");
+    assert.equal(res.cursor.activity_source, "filesystem_mtime");
+  });
+});
+
+test("collectSource on a shared LocalDirectoryProvider instance isolates concurrent file_stats without cross-contamination", async () => {
+  await withTempDir(async (base) => {
+    const rootA = path.join(base, "root_a");
+    const rootB = path.join(base, "root_b");
+    fs.mkdirSync(rootA, { recursive: true });
+    fs.mkdirSync(rootB, { recursive: true });
+
+    const fileA = path.join(rootA, "a.py");
+    const fileB = path.join(rootB, "b.py");
+    fs.writeFileSync(fileA, "a = 1\n", "utf8");
+    fs.writeFileSync(fileB, "b = 'much longer content for distinct size'\n", "utf8");
+    fs.utimesSync(fileA, 1_762_000_000, 1_762_000_000);
+    fs.utimesSync(fileB, 1_766_000_000, 1_766_000_000);
+
+    const statA = fs.statSync(fileA, { bigint: true });
+    const statB = fs.statSync(fileB, { bigint: true });
+    assert.notEqual(statA.mtimeNs, statB.mtimeNs);
+    assert.notEqual(statA.size, statB.size);
+
+    const provider = new LocalDirectoryProvider();
+    const origRead = provider._read.bind(provider);
+
+    // Deterministic interleaving: A finishes origRead, then pauses while B runs origRead
+    let resolveARead!: () => void;
+    let resolveBRead!: () => void;
+    const aReadDone = new Promise<void>((r) => {
+      resolveARead = r;
+    });
+    const bReadDone = new Promise<void>((r) => {
+      resolveBRead = r;
+    });
+    let aIntercepted = false;
+    let bIntercepted = false;
+
+    provider._read = async (req, relPath, remaining) => {
+      if (relPath === "a.py" && !aIntercepted) {
+        aIntercepted = true;
+        const out = await origRead(req, relPath, remaining);
+        resolveARead();
+        await bReadDone;
+        return out;
+      }
+      if (relPath === "b.py" && !bIntercepted) {
+        bIntercepted = true;
+        await aReadDone;
+        const out = await origRead(req, relPath, remaining);
+        resolveBRead();
+        return out;
+      }
+      return origRead(req, relPath, remaining);
+    };
+
+    const reqA = makeRequest(rootA, { includePaths: ["**/*.py"] });
+    const reqB = makeRequest(rootB, { includePaths: ["**/*.py"] });
+
+    const [resA, resB] = await Promise.all([
+      provider.collectSource(reqA, null),
+      provider.collectSource(reqB, null),
+    ]);
+
+    assert.deepEqual(resA.cursor.file_stats["a.py"], [statA.mtimeNs, statA.size]);
+    assert.deepEqual(resB.cursor.file_stats["b.py"], [statB.mtimeNs, statB.size]);
+    assert.equal(Object.hasOwn(provider, "_lastStat"), false);
+
+    // Also exercise unpatched concurrent async PDF reads on the same shared instance
+    const pdfA = path.join(rootA, "report_a.pdf");
+    const pdfB = path.join(rootB, "report_b.pdf");
+    fs.writeFileSync(pdfA, buildSyntheticPdf(["Eval A: pass rate 91.0%"]));
+    fs.writeFileSync(pdfB, buildSyntheticPdf(["Eval B: much longer summary text, pass rate 95.5%"]));
+    fs.utimesSync(pdfA, 1_762_100_000, 1_762_100_000);
+    fs.utimesSync(pdfB, 1_766_100_000, 1_766_100_000);
+    const pdfStatA = fs.statSync(pdfA, { bigint: true });
+    const pdfStatB = fs.statSync(pdfB, { bigint: true });
+
+    const sharedProvider = new LocalDirectoryProvider();
+    const [pdfResA, pdfResB] = await Promise.all([
+      sharedProvider.collectSource(makeRequest(rootA, { includePaths: ["**/*.pdf"] }), null),
+      sharedProvider.collectSource(makeRequest(rootB, { includePaths: ["**/*.pdf"] }), null),
+    ]);
+    assert.deepEqual(pdfResA.cursor.file_stats["report_a.pdf"], [pdfStatA.mtimeNs, pdfStatA.size]);
+    assert.deepEqual(pdfResB.cursor.file_stats["report_b.pdf"], [pdfStatB.mtimeNs, pdfStatB.size]);
+  });
+});
+
+test("readContext and _read reject internal symlinks or junctions pointing to denied directories or internal files", async () => {
+  await withTempDir(async (root) => {
+    const gitDir = path.join(root, ".git");
+    const realSub = path.join(root, "real_sub");
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.mkdirSync(realSub, { recursive: true });
+
+    const gitSecret = path.join(gitDir, "leak.py");
+    const innerFile = path.join(realSub, "inner.py");
+    fs.writeFileSync(gitSecret, "SECRET_GIT = 1\n", "utf8");
+    fs.writeFileSync(innerFile, "ok = 1\n", "utf8");
+
+    // Internal junction pointing to denied .git directory
+    fs.symlinkSync(
+      gitDir,
+      path.join(root, "innocent_dir"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    // Internal junction pointing to an allowed subdirectory
+    fs.symlinkSync(
+      realSub,
+      path.join(root, "alias_sub"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const provider = new LocalDirectoryProvider();
+    const req = makeRequest(root, { includePaths: ["**/*.py"] });
+    const gitRev = `sha256:${createHash("sha256").update("SECRET_GIT = 1\n", "utf8").digest("hex")}`;
+    const innerRev = `sha256:${createHash("sha256").update("ok = 1\n", "utf8").digest("hex")}`;
+
+    // Junction to denied .git dir MUST be rejected with unsafe_path
+    await assert.rejects(
+      () => provider.readContext({ source_request: req, revision: gitRev, path: "innocent_dir/leak.py" }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "unsafe_path",
+    );
+
+    // Internal junction to allowed dir MUST NOT be followed (symlink_not_followed)
+    await assert.rejects(
+      () => provider.readContext({ source_request: req, revision: innerRev, path: "alias_sub/inner.py" }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "symlink_not_followed",
+    );
+  });
+});
+
+test("checkUpdates and collectSource emit safe structured INFO logs to stderr without leaking paths or contents", async () => {
+  await withTempDir(async (root) => {
+    const secretFilename = "ultra_secret_filename_9911.py";
+    const secretContent = "TOP_SECRET_PAYLOAD_8822 = 1\n";
+    fs.writeFileSync(path.join(root, secretFilename), secretContent, "utf8");
+
+    const provider = new LocalDirectoryProvider();
+    const req = makeRequest(root, { includePaths: ["**/*.py"] });
+
+    let stderrOut = "";
+    let stdoutOut = "";
+    const origStderr = process.stderr.write.bind(process.stderr);
+    const origStdout = process.stdout.write.bind(process.stdout);
+    process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+      stderrOut += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return true;
+    }) as typeof process.stderr.write;
+    process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+      stdoutOut += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return true;
+    }) as typeof process.stdout.write;
+
+    try {
+      const collected = await provider.collectSource(req, null);
+      provider.checkUpdates(req, collected.cursor);
+    } finally {
+      process.stderr.write = origStderr;
+      process.stdout.write = origStdout;
+    }
+
+    assert.equal(stdoutOut, "");
+    const lines = stderrOut
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const actions = lines.map((entry) => String(entry.action));
+    assert.ok(
+      lines.some((e) => e.log_level === "INFO" && e.module_name === "local_directory" && String(e.action).startsWith("collect_source_completed:")),
+      `Expected collect_source_completed INFO log, got: ${JSON.stringify(actions)}`,
+    );
+    assert.ok(
+      lines.some((e) => e.log_level === "INFO" && e.module_name === "local_directory" && String(e.action).startsWith("check_updates_completed:")),
+      `Expected check_updates_completed INFO log, got: ${JSON.stringify(actions)}`,
+    );
+    assert.equal(stderrOut.includes(secretFilename), false);
+    assert.equal(stderrOut.includes("TOP_SECRET_PAYLOAD_8822"), false);
+  });
+});
+
+test("collectSource safely handles __proto__ and Object.prototype property names without prototype pollution", async () => {
+  await withTempDir(async (root) => {
+    fs.writeFileSync(path.join(root, "__proto__"), "harmless text\n", "utf8");
+    fs.writeFileSync(path.join(root, "constructor"), "ctor text\n", "utf8");
+    fs.writeFileSync(path.join(root, "ok.py"), "x = 1\n", "utf8");
+    const provider = new LocalDirectoryProvider();
+    const req = makeRequest(root, { includePaths: ["**"] });
+
+    const res = await provider.collectSource(req, null);
+    assert.equal(res.coverage.state, "complete");
+    assert.equal(Object.getPrototypeOf(res.cursor.inventory), Object.prototype);
+    assert.equal(Object.getPrototypeOf(res.cursor.file_stats), Object.prototype);
+    assert.equal(Object.getPrototypeOf(res.cursor.skipped), Object.prototype);
+    assert.equal(Object.hasOwn(res.cursor.inventory, "constructor"), true);
+    assert.equal(Object.hasOwn(res.cursor.inventory, "ok.py"), true);
+    assert.equal(Object.hasOwn(res.cursor.file_stats, "constructor"), true);
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  });
+});

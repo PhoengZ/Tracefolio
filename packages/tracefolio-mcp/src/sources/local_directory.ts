@@ -5,6 +5,7 @@
  * Exact TypeScript port of src/tracefolio/sources/local_directory.py.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -25,7 +26,13 @@ import {
 } from "../contracts/evidence.js";
 import { TracefolioError } from "../errors.js";
 import { createLogger } from "../logger.js";
-import { isRelativeTo, mandatoryAllowed, pathAllowed, resolveAllowedPath } from "../privacy.js";
+import {
+  isRelativeTo,
+  mandatoryAllowed,
+  pathAllowed,
+  resolveAllowedPath,
+  safeRelative,
+} from "../privacy.js";
 import {
   isFullSnapshot,
   isPermanentContentError,
@@ -50,6 +57,30 @@ export const RACY_MARGIN_NS = 2_000_000_000n;
 
 const CHECK_UPDATES_PATH_LIMIT = 200;
 const READ_CHUNK_BYTES = 65_536;
+const MAX_SAFE_READ_SIZE = BigInt(Number.MAX_SAFE_INTEGER);
+
+interface LastStatSlot {
+  value: [bigint, bigint] | null;
+}
+
+const lastStatStore = new AsyncLocalStorage<LastStatSlot>();
+
+function setOwn<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function cloneOwnRecord<T>(source: Record<string, T>): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const key of Object.keys(source)) {
+    setOwn(out, key, source[key]);
+  }
+  return out;
+}
 
 const ISO_DATETIME_RE =
   /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(Z|[+-]\d{2}:?\d{2})?$/;
@@ -108,9 +139,46 @@ function sha256Utf8(text: string): string {
   return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
 }
 
+function resolveConfinedPath(root: string, relPath: string): string {
+  const target = resolveAllowedPath(root, relPath);
+  let resolvedRoot: string;
+  try {
+    resolvedRoot = fs.realpathSync.native(root);
+  } catch {
+    throw new TracefolioError("unsafe_path");
+  }
+  const resolvedRel = path.relative(resolvedRoot, target).split(path.sep).join("/");
+  if (!resolvedRel || !mandatoryAllowed(resolvedRel)) {
+    throw new TracefolioError("unsafe_path");
+  }
+  const rel = safeRelative(relPath);
+  let walkCur = resolvedRoot;
+  for (const seg of rel.split("/")) {
+    walkCur = path.join(walkCur, seg);
+    try {
+      const lst = fs.lstatSync(walkCur);
+      if (lst.isSymbolicLink()) {
+        throw new TracefolioError(
+          "symlink_not_followed",
+          "Operation could not be completed.",
+          3,
+        );
+      }
+    } catch (err) {
+      if (err instanceof TracefolioError) throw err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        break;
+      }
+      throw new TracefolioError("unsafe_path");
+    }
+  }
+  return target;
+}
+
 function safeStatPair(root: string, relPath: string): [bigint, bigint] | null {
   try {
-    const target = resolveAllowedPath(root, relPath);
+    const target = resolveConfinedPath(root, relPath);
     const st = fs.statSync(target, { bigint: true });
     return [st.mtimeNs, st.size];
   } catch {
@@ -138,15 +206,13 @@ function directoryMtimeBounds(
 ): [string | null, string | null, ActivitySource | null] {
   const mtimes: string[] = [];
   for (const rel of paths) {
-    try {
-      const target = path.join(root, ...rel.split("/"));
-      const st = fs.statSync(target, { bigint: true });
-      const ts = toUtc(mtimeNsToWholeSeconds(st.mtimeNs));
-      if (ts) {
-        mtimes.push(ts);
-      }
-    } catch {
+    const pair = safeStatPair(root, rel);
+    if (pair === null) {
       continue;
+    }
+    const ts = toUtc(mtimeNsToWholeSeconds(pair[0]));
+    if (ts) {
+      mtimes.push(ts);
     }
   }
   if (mtimes.length === 0) {
@@ -156,9 +222,31 @@ function directoryMtimeBounds(
   return [mtimes[0], mtimes[mtimes.length - 1], "filesystem_mtime"];
 }
 
-function readBoundedBytes(target: string, maxBytes: number): Buffer {
+interface BoundedReadResult {
+  raw: Buffer;
+  fdStat: fs.BigIntStats;
+}
+
+function readBoundedBytes(
+  target: string,
+  full: boolean,
+  limit: number,
+  remaining: number | null,
+): BoundedReadResult {
   const fd = fs.openSync(target, "r");
   try {
+    const fdStat = fs.fstatSync(fd, { bigint: true });
+    if (!full && remaining !== null && fdStat.size > BigInt(remaining)) {
+      throw new TracefolioError("source_byte_budget", "Operation could not be completed.", 3);
+    }
+    if (!full && fdStat.size > BigInt(limit)) {
+      throw new TracefolioError("content_budget", "Operation could not be completed.", 3);
+    }
+    if (full && fdStat.size >= MAX_SAFE_READ_SIZE) {
+      throw new TracefolioError("content_budget", "Operation could not be completed.", 3);
+    }
+    const readCap = full ? Number(fdStat.size) : limit;
+    const maxBytes = readCap + 1;
     const chunks: Buffer[] = [];
     let totalRead = 0;
     while (totalRead < maxBytes) {
@@ -171,7 +259,8 @@ function readBoundedBytes(target: string, maxBytes: number): Buffer {
       chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
       totalRead += bytesRead;
     }
-    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
+    const raw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
+    return { raw, fdStat };
   } finally {
     fs.closeSync(fd);
   }
@@ -197,18 +286,18 @@ function cloneFileStats(
   source: Record<string, IntOrBigInt[]>,
 ): Record<string, IntOrBigInt[]> {
   const cloned: Record<string, IntOrBigInt[]> = {};
-  for (const [k, v] of Object.entries(source)) {
-    cloned[k] = v.length === 2 ? [BigInt(v[0]), BigInt(v[1])] : [...v];
+  for (const k of Object.keys(source)) {
+    const v = source[k];
+    setOwn(cloned, k, v.length === 2 ? [BigInt(v[0]), BigInt(v[1])] : [...v]);
   }
   return cloned;
 }
 
 export class LocalDirectoryProvider implements SourceProvider {
-  private _lastStat: [bigint, bigint] | null = null;
-
   checkUpdates(req: SourceRequest, cursor: SourceCursor): Record<string, unknown> {
     const paths = this.scanPaths(req);
     if (!cursor.head) {
+      logger.info(`check_updates_completed:status=initial,files=${paths.length}`);
       return { status: "initial", file_count: paths.length };
     }
     const stats = new Map<string, [bigint, bigint]>();
@@ -232,12 +321,17 @@ export class LocalDirectoryProvider implements SourceProvider {
       }
     }
     changed.sort(compareCodePoints);
+    const status = changed.length > 0 ? "changed" : "unchanged";
+    const truncated = changed.length > CHECK_UPDATES_PATH_LIMIT;
+    logger.info(
+      `check_updates_completed:status=${status},files=${paths.length},changed=${changed.length},truncated=${truncated}`,
+    );
     return {
-      status: changed.length > 0 ? "changed" : "unchanged",
+      status,
       method: "mtime_size",
       paths: changed.slice(0, CHECK_UPDATES_PATH_LIMIT),
       path_count: changed.length,
-      truncated: changed.length > CHECK_UPDATES_PATH_LIMIT,
+      truncated,
     };
   }
 
@@ -333,8 +427,11 @@ export class LocalDirectoryProvider implements SourceProvider {
     relPath: string,
     remaining: number | null = null,
   ): Promise<[string, Record<string, unknown>, number]> {
-    this._lastStat = null;
-    const target = resolveAllowedPath(req.locator, relPath);
+    const slot = lastStatStore.getStore();
+    if (slot) {
+      slot.value = null;
+    }
+    const target = resolveConfinedPath(req.locator, relPath);
     const full = isFullSnapshot(req);
     const limit = isDocumentArtifact(relPath)
       ? req.limits.max_notebook_bytes
@@ -348,13 +445,22 @@ export class LocalDirectoryProvider implements SourceProvider {
       if (!full && before.size > BigInt(limit)) {
         throw new TracefolioError("content_budget", "Operation could not be completed.", 3);
       }
-      const readCap = full ? Number(before.size) : limit;
-      const raw = readBoundedBytes(target, readCap + 1);
+      if (full && before.size >= MAX_SAFE_READ_SIZE) {
+        throw new TracefolioError("content_budget", "Operation could not be completed.", 3);
+      }
+      const { raw, fdStat } = readBoundedBytes(target, full, limit, remaining);
       const after = fs.statSync(target, { bigint: true });
-      if (before.mtimeNs !== after.mtimeNs || before.size !== after.size) {
+      if (
+        before.mtimeNs !== fdStat.mtimeNs ||
+        before.size !== fdStat.size ||
+        before.mtimeNs !== after.mtimeNs ||
+        before.size !== after.size
+      ) {
         throw new TracefolioError("unstable_observation", "Operation could not be completed.", 3);
       }
-      this._lastStat = [after.mtimeNs, after.size];
+      if (slot) {
+        slot.value = [after.mtimeNs, after.size];
+      }
       const [text, metadata] = await normalizeText(raw, relPath, req.limits, {
         fullContent: full,
       });
@@ -395,175 +501,131 @@ export class LocalDirectoryProvider implements SourceProvider {
     req: SourceRequest,
     previous: SourceCursor | null,
   ): Promise<CollectionResult> {
-    const prev = previous ?? SourceCursorSchema.parse({});
-    let verification = [...prev.verification_pending];
-    const resumed = Boolean(
-      prev.target !== null || prev.pending.length > 0 || verification.length > 0,
-    );
+    const slot: LastStatSlot = { value: null };
+    return lastStatStore.run(slot, async () => {
+      const prev = previous ?? SourceCursorSchema.parse({});
+      let verification = [...prev.verification_pending];
+      const resumed = Boolean(
+        prev.target !== null || prev.pending.length > 0 || verification.length > 0,
+      );
 
-    let names: string[];
-    let inventory: Record<string, string>;
-    let baseline: Record<string, string>;
-    let skipped: Record<string, string>;
-    let fileStats: Record<string, IntOrBigInt[]>;
+      let names: string[];
+      let inventory: Record<string, string>;
+      let baseline: Record<string, string>;
+      let skipped: Record<string, string>;
+      let fileStats: Record<string, IntOrBigInt[]>;
 
-    if (resumed) {
-      names = [...prev.pending];
-      inventory = { ...prev.inventory };
-      baseline = { ...prev.baseline };
-      skipped = { ...prev.skipped };
-      fileStats = cloneFileStats(prev.file_stats);
-    } else {
-      const walked = this.scanPaths(req);
-      const prevObsNs = parseUtcNs(prev.observed_at);
-      names = [];
-      inventory = {};
-      skipped = {};
-      fileStats = {};
-      baseline = { ...prev.inventory };
+      if (resumed) {
+        names = [...prev.pending];
+        inventory = cloneOwnRecord(prev.inventory);
+        baseline = cloneOwnRecord(prev.baseline);
+        skipped = cloneOwnRecord(prev.skipped);
+        fileStats = cloneFileStats(prev.file_stats);
+      } else {
+        const walked = this.scanPaths(req);
+        const prevObsNs = parseUtcNs(prev.observed_at);
+        names = [];
+        inventory = {};
+        skipped = {};
+        fileStats = {};
+        baseline = cloneOwnRecord(prev.inventory);
 
-      for (const filePath of walked) {
-        const statPair = safeStatPair(req.locator, filePath);
-        const prevStat = Object.hasOwn(prev.file_stats, filePath)
-          ? prev.file_stats[filePath]
-          : undefined;
-        const canFastSkip =
-          statPair !== null &&
-          prevStat !== undefined &&
-          prevStat.length === 2 &&
-          BigInt(prevStat[0]) === statPair[0] &&
-          BigInt(prevStat[1]) === statPair[1] &&
-          prevObsNs !== null &&
-          prevObsNs - statPair[0] >= RACY_MARGIN_NS &&
-          (Object.hasOwn(prev.inventory, filePath) || Object.hasOwn(prev.skipped, filePath));
+        for (const filePath of walked) {
+          const statPair = safeStatPair(req.locator, filePath);
+          const prevStat = Object.hasOwn(prev.file_stats, filePath)
+            ? prev.file_stats[filePath]
+            : undefined;
+          const canFastSkip =
+            statPair !== null &&
+            prevStat !== undefined &&
+            prevStat.length === 2 &&
+            BigInt(prevStat[0]) === statPair[0] &&
+            BigInt(prevStat[1]) === statPair[1] &&
+            prevObsNs !== null &&
+            prevObsNs - statPair[0] >= RACY_MARGIN_NS &&
+            (Object.hasOwn(prev.inventory, filePath) || Object.hasOwn(prev.skipped, filePath));
 
-        if (canFastSkip) {
-          fileStats[filePath] = statPair;
-          if (Object.hasOwn(prev.inventory, filePath)) {
-            inventory[filePath] = prev.inventory[filePath];
+          if (canFastSkip) {
+            setOwn(fileStats, filePath, statPair);
+            if (Object.hasOwn(prev.inventory, filePath)) {
+              setOwn(inventory, filePath, prev.inventory[filePath]);
+            }
+            if (Object.hasOwn(prev.skipped, filePath)) {
+              setOwn(skipped, filePath, prev.skipped[filePath]);
+            }
+          } else {
+            names.push(filePath);
           }
-          if (Object.hasOwn(prev.skipped, filePath)) {
-            skipped[filePath] = prev.skipped[filePath];
-          }
-        } else {
-          names.push(filePath);
         }
+        verification = [];
       }
-      verification = [];
-    }
 
-    const full = isFullSnapshot(req);
-    const selected = full ? names : names.slice(0, req.limits.max_files_per_source);
-    const records: EvidenceRecord[] = [];
-    const retry: string[] = [];
-    const limitations: string[] = [];
-    const invalidated: string[] = [];
-    const deletions = new Set<string>();
+      const full = isFullSnapshot(req);
+      const selected = full ? names : names.slice(0, req.limits.max_files_per_source);
+      const records: EvidenceRecord[] = [];
+      const retry: string[] = [];
+      const limitations: string[] = [];
+      const invalidated: string[] = [];
+      const deletions = new Set<string>();
 
-    const removed = (filePath: string): void => {
-      const hadInv = Object.hasOwn(inventory, filePath) ? inventory[filePath] : undefined;
-      delete inventory[filePath];
-      const last =
-        hadInv ?? (Object.hasOwn(baseline, filePath) ? baseline[filePath] : undefined);
-      delete fileStats[filePath];
-      const hadSkipped = Object.hasOwn(skipped, filePath);
-      delete skipped[filePath];
-      const wasSkipped = hadSkipped || Object.hasOwn(prev.skipped, filePath);
-      if (last && !wasSkipped && !deletions.has(filePath)) {
-        records.push(
-          makeEvidence(
-            req,
-            `deleted-${last}`,
-            filePath,
-            "File deleted from source snapshot.",
-          ),
-        );
-        invalidated.push(filePath);
-        deletions.add(filePath);
-      }
-    };
-
-    let total = 0;
-    for (const filePath of selected) {
-      try {
-        const [text, metadata, size] = await this._read(
-          req,
-          filePath,
-          req.limits.max_total_source_bytes - total,
-        );
-        total += size;
-        if (!full && total > req.limits.max_total_source_bytes) {
-          throw new TracefolioError("source_byte_budget", "Operation could not be completed.", 3);
-        }
-        const contentHash = sha256Utf8(text);
-        inventory[filePath] = contentHash;
+      const removed = (filePath: string): void => {
+        const hadInv = Object.hasOwn(inventory, filePath) ? inventory[filePath] : undefined;
+        delete inventory[filePath];
+        const last =
+          hadInv ?? (Object.hasOwn(baseline, filePath) ? baseline[filePath] : undefined);
+        delete fileStats[filePath];
+        const hadSkipped = Object.hasOwn(skipped, filePath);
         delete skipped[filePath];
-        const statPair = this._lastStat ?? safeStatPair(req.locator, filePath);
-        if (statPair !== null) {
-          fileStats[filePath] = statPair;
-        }
-        if (!verification.includes(filePath)) {
-          verification.push(filePath);
-        }
-        const baselineHash = Object.hasOwn(baseline, filePath) ? baseline[filePath] : undefined;
-        if (baselineHash !== contentHash) {
+        const wasSkipped = hadSkipped || Object.hasOwn(prev.skipped, filePath);
+        if (last && !wasSkipped && !deletions.has(filePath)) {
           records.push(
-            makeEvidence(req, `sha256:${contentHash}`, filePath, text, extractEvidenceMeta(metadata)),
+            makeEvidence(
+              req,
+              `deleted-${last}`,
+              filePath,
+              "File deleted from source snapshot.",
+            ),
           );
           invalidated.push(filePath);
+          deletions.add(filePath);
         }
-      } catch (err) {
-        if (!(err instanceof TracefolioError)) {
-          throw err;
-        }
-        if (err.code === "source_missing") {
-          removed(filePath);
-          continue;
-        }
-        if (isPermanentContentError(err.code)) {
-          skipped[filePath] = err.code;
-          limitations.push(err.code);
-          const statPair = safeStatPair(req.locator, filePath);
-          if (statPair !== null) {
-            fileStats[filePath] = statPair;
-          }
-          continue;
-        }
-        retry.push(filePath);
-        limitations.push(err.code);
-      }
-    }
+      };
 
-    const pending = [...retry, ...names.slice(selected.length)];
-
-    if (pending.length === 0 && verification.length > 0) {
-      // Verify only files read during this scan cycle (unchanged fast-skipped files
-      // were already verified in a prior complete run).
-      const slots = req.limits.max_files_per_source - selected.length;
-      let remainingVerification: string[] = [];
-      for (let index = 0; index < verification.length; index++) {
-        const filePath = verification[index];
-        if (!full && index >= slots) {
-          remainingVerification = verification.slice(index);
-          limitations.push("verification_pending");
-          break;
-        }
-        if (!Object.hasOwn(inventory, filePath)) {
-          continue;
-        }
+      let total = 0;
+      for (const filePath of selected) {
         try {
-          const [verified, , size] = await this._read(
+          slot.value = null;
+          const [text, metadata, size] = await this._read(
             req,
             filePath,
             req.limits.max_total_source_bytes - total,
           );
           total += size;
-          if (sha256Utf8(verified) !== inventory[filePath]) {
-            throw new TracefolioError(
-              "unstable_observation",
-              "Operation could not be completed.",
-              3,
+          if (!full && total > req.limits.max_total_source_bytes) {
+            throw new TracefolioError("source_byte_budget", "Operation could not be completed.", 3);
+          }
+          const contentHash = sha256Utf8(text);
+          setOwn(inventory, filePath, contentHash);
+          delete skipped[filePath];
+          const statPair = slot.value ?? safeStatPair(req.locator, filePath);
+          if (statPair !== null) {
+            setOwn(fileStats, filePath, statPair);
+          }
+          if (!verification.includes(filePath)) {
+            verification.push(filePath);
+          }
+          const baselineHash = Object.hasOwn(baseline, filePath) ? baseline[filePath] : undefined;
+          if (baselineHash !== contentHash) {
+            records.push(
+              makeEvidence(
+                req,
+                `sha256:${contentHash}`,
+                filePath,
+                text,
+                extractEvidenceMeta(metadata),
+              ),
             );
+            invalidated.push(filePath);
           }
         } catch (err) {
           if (!(err instanceof TracefolioError)) {
@@ -573,103 +635,162 @@ export class LocalDirectoryProvider implements SourceProvider {
             removed(filePath);
             continue;
           }
-          if (err.code === "source_byte_budget") {
-            remainingVerification = verification.slice(index);
-            limitations.push(err.code);
-            break;
-          }
           if (isPermanentContentError(err.code)) {
-            delete inventory[filePath];
-            skipped[filePath] = err.code;
+            setOwn(skipped, filePath, err.code);
             limitations.push(err.code);
+            const statPair = safeStatPair(req.locator, filePath);
+            if (statPair !== null) {
+              setOwn(fileStats, filePath, statPair);
+            }
             continue;
           }
-          pending.push(filePath);
+          retry.push(filePath);
           limitations.push(err.code);
-          // Refresh this file, then verify the new inventory again.
-          break;
         }
       }
-      verification = remainingVerification;
-    }
 
-    const complete = pending.length === 0 && verification.length === 0;
-    if (complete) {
-      const deletedPaths = Object.keys(baseline)
-        .filter((p) => !Object.hasOwn(inventory, p))
-        .sort(compareCodePoints);
-      for (const deletedPath of deletedPaths) {
-        if (
-          deletions.has(deletedPath) ||
-          Object.hasOwn(skipped, deletedPath) ||
-          Object.hasOwn(prev.skipped, deletedPath)
-        ) {
-          continue;
+      const pending = [...retry, ...names.slice(selected.length)];
+
+      if (pending.length === 0 && verification.length > 0) {
+        // Verify only files read during this scan cycle (unchanged fast-skipped files
+        // were already verified in a prior complete run).
+        const slots = req.limits.max_files_per_source - selected.length;
+        let remainingVerification: string[] = [];
+        for (let index = 0; index < verification.length; index++) {
+          const filePath = verification[index];
+          if (!full && index >= slots) {
+            remainingVerification = verification.slice(index);
+            limitations.push("verification_pending");
+            break;
+          }
+          if (!Object.hasOwn(inventory, filePath)) {
+            continue;
+          }
+          try {
+            slot.value = null;
+            const [verified, , size] = await this._read(
+              req,
+              filePath,
+              req.limits.max_total_source_bytes - total,
+            );
+            total += size;
+            if (sha256Utf8(verified) !== inventory[filePath]) {
+              throw new TracefolioError(
+                "unstable_observation",
+                "Operation could not be completed.",
+                3,
+              );
+            }
+          } catch (err) {
+            if (!(err instanceof TracefolioError)) {
+              throw err;
+            }
+            if (err.code === "source_missing") {
+              removed(filePath);
+              continue;
+            }
+            if (err.code === "source_byte_budget") {
+              remainingVerification = verification.slice(index);
+              limitations.push(err.code);
+              break;
+            }
+            if (isPermanentContentError(err.code)) {
+              delete inventory[filePath];
+              setOwn(skipped, filePath, err.code);
+              limitations.push(err.code);
+              continue;
+            }
+            pending.push(filePath);
+            limitations.push(err.code);
+            // Refresh this file, then verify the new inventory again.
+            break;
+          }
         }
-        records.push(
-          makeEvidence(
-            req,
-            `deleted-${baseline[deletedPath]}`,
-            deletedPath,
-            "File deleted from source snapshot.",
-          ),
-        );
-        invalidated.push(deletedPath);
+        verification = remainingVerification;
       }
-      const skippedCodes = [...new Set(Object.values(skipped))].sort(compareCodePoints);
-      limitations.push(...skippedCodes);
-    } else {
-      limitations.push("pending_files");
-    }
 
-    const revision = `sha256:${digest(inventory)}`;
-    const sortedInventoryKeys = Object.keys(inventory).sort(compareCodePoints);
-    let [firstAt, lastAt, activitySrc] = directoryMtimeBounds(req.locator, sortedInventoryKeys);
-    if (!complete) {
-      const bounds = [prev.first_activity_at, prev.last_activity_at, firstAt, lastAt].filter(
-        (d): d is string => Boolean(d),
-      );
-      if (bounds.length > 0) {
-        bounds.sort(compareCodePoints);
-        firstAt = bounds[0];
-        lastAt = bounds[bounds.length - 1];
+      const complete = pending.length === 0 && verification.length === 0;
+      if (complete) {
+        const deletedPaths = Object.keys(baseline)
+          .filter((p) => !Object.hasOwn(inventory, p))
+          .sort(compareCodePoints);
+        for (const deletedPath of deletedPaths) {
+          if (
+            deletions.has(deletedPath) ||
+            Object.hasOwn(skipped, deletedPath) ||
+            Object.hasOwn(prev.skipped, deletedPath)
+          ) {
+            continue;
+          }
+          records.push(
+            makeEvidence(
+              req,
+              `deleted-${baseline[deletedPath]}`,
+              deletedPath,
+              "File deleted from source snapshot.",
+            ),
+          );
+          invalidated.push(deletedPath);
+        }
+        const skippedCodes = [...new Set(Object.values(skipped))].sort(compareCodePoints);
+        limitations.push(...skippedCodes);
       } else {
-        firstAt = null;
-        lastAt = null;
+        limitations.push("pending_files");
       }
-      activitySrc = activitySrc ?? prev.activity_source;
-    }
 
-    const fastPath =
-      !resumed &&
-      selected.length === 0 &&
-      records.length === 0 &&
-      complete &&
-      prev.head !== null;
+      const revision = `sha256:${digest(inventory)}`;
+      const sortedInventoryKeys = Object.keys(inventory).sort(compareCodePoints);
+      let [firstAt, lastAt, activitySrc] = directoryMtimeBounds(req.locator, sortedInventoryKeys);
+      if (!complete) {
+        const bounds = [prev.first_activity_at, prev.last_activity_at, firstAt, lastAt].filter(
+          (d): d is string => Boolean(d),
+        );
+        if (bounds.length > 0) {
+          bounds.sort(compareCodePoints);
+          firstAt = bounds[0];
+          lastAt = bounds[bounds.length - 1];
+        } else {
+          firstAt = null;
+          lastAt = null;
+        }
+        activitySrc = activitySrc ?? prev.activity_source;
+      }
 
-    const cursor = SourceCursorSchema.parse({
-      fingerprint: prev.fingerprint,
-      head: complete ? revision : prev.head,
-      target: complete ? null : revision,
-      pending,
-      verification_pending: verification,
-      inventory,
-      baseline: complete ? {} : baseline,
-      skipped,
-      file_stats: fileStats,
-      observed_at: utcNow(),
-      first_activity_at: firstAt,
-      last_activity_at: lastAt,
-      activity_source: activitySrc,
-    });
+      const fastPath =
+        !resumed &&
+        selected.length === 0 &&
+        records.length === 0 &&
+        complete &&
+        prev.head !== null;
 
-    return CollectionResultSchema.parse({
-      evidence: records,
-      cursor,
-      coverage: makeCoverage(req, revision, limitations.length === 0, limitations),
-      invalidated_paths: invalidated,
-      changed: records.length > 0,
-      fast_path: fastPath,
+      const cursor = SourceCursorSchema.parse({
+        fingerprint: prev.fingerprint,
+        head: complete ? revision : prev.head,
+        target: complete ? null : revision,
+        pending,
+        verification_pending: verification,
+        inventory,
+        baseline: complete ? {} : baseline,
+        skipped,
+        file_stats: fileStats,
+        observed_at: utcNow(),
+        first_activity_at: firstAt,
+        last_activity_at: lastAt,
+        activity_source: activitySrc,
+      });
+
+      logger.info(
+        `collect_source_completed:complete=${complete},fast_path=${fastPath},selected=${selected.length},evidence=${records.length},pending=${pending.length},skipped=${Object.keys(skipped).length}`,
+      );
+
+      return CollectionResultSchema.parse({
+        evidence: records,
+        cursor,
+        coverage: makeCoverage(req, revision, limitations.length === 0, limitations),
+        invalidated_paths: invalidated,
+        changed: records.length > 0,
+        fast_path: fastPath,
+      });
     });
   }
 }
