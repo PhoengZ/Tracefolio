@@ -21,10 +21,10 @@ SRC_DIR = WORKTREE_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from tracefolio.collection import project_fingerprint, source_fingerprint  # noqa: E402
-from tracefolio.contracts.common import Coverage, SourceCoverage, utc_now  # noqa: E402
-from tracefolio.contracts.evidence import EvidenceRecord, SourceCursor  # noqa: E402
-from tracefolio.contracts.knowledge import (  # noqa: E402
+from tracefolio.collection import project_fingerprint, source_fingerprint
+from tracefolio.contracts.common import Coverage, SourceCoverage, utc_now
+from tracefolio.contracts.evidence import EvidenceRecord, SourceCursor
+from tracefolio.contracts.knowledge import (
     Claim,
     Metric,
     ProjectRecord,
@@ -32,13 +32,13 @@ from tracefolio.contracts.knowledge import (  # noqa: E402
     Skill,
     WorkRecord,
 )
-from tracefolio.errors import TracefolioError  # noqa: E402
-from tracefolio.portfolio import summarize_portfolio  # noqa: E402
-from tracefolio.privacy import PrivacyPolicy, sanitize_text  # noqa: E402
-from tracefolio.resume import check_resume_layout  # noqa: E402
-from tracefolio.sources.base import digest, evidence_digest_body  # noqa: E402
-from tracefolio.state import AnalysisLedger, SourceState, StateStore  # noqa: E402
-from tracefolio.workspace import Workspace  # noqa: E402
+from tracefolio.errors import TracefolioError
+from tracefolio.portfolio import summarize_portfolio
+from tracefolio.privacy import PrivacyPolicy, sanitize_text
+from tracefolio.resume import check_resume_layout
+from tracefolio.sources.base import digest, evidence_digest_body
+from tracefolio.state import AnalysisLedger, SourceState, StateStore
+from tracefolio.workspace import Workspace
 
 POC_DIR = Path(__file__).resolve().parent
 BUNDLE_PATH = POC_DIR / "dist" / "poc-cli.mjs"

@@ -9,6 +9,7 @@ SAFETY GUARANTEES:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -24,7 +25,7 @@ SRC_DIR = WORKTREE_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from tracefolio.auth.github_oauth import (  # noqa: E402
+from tracefolio.auth.github_oauth import (
     _delete_token,
     _keyring_service,
     _save_token,
@@ -32,7 +33,7 @@ from tracefolio.auth.github_oauth import (  # noqa: E402
     get_github_token,
     get_stored_scopes,
 )
-from tracefolio.workspace import Workspace  # noqa: E402
+from tracefolio.workspace import Workspace
 
 POC_DIR = Path(__file__).resolve().parent
 BUNDLE_PATH = POC_DIR / "dist" / "poc-cli.mjs"
@@ -104,7 +105,7 @@ def main() -> int:
         # K1: Python writes (triggering WinVaultKeyring compound target) -> TS reads
         # =====================================================================
         _save_token(fake_token_py, py_scopes, home_namespace=isolated_ns)
-        code, ts_get, raw_out, raw_err = run_ts(
+        code, ts_get, _, _ = run_ts(
             [
                 "keyring-get",
                 "--namespace",
@@ -220,7 +221,7 @@ def main() -> int:
         # K6 + K5: Mock Device Flow -> Keyring + workspace.json Identity Sync + Zero-Leak Audit
         # =====================================================================
         home_dir = SANDBOX_DIR / "home"
-        ws = Workspace.open(home=home_dir)
+        Workspace.open(home=home_dir)
         code_flow, ts_flow_res, flow_stdout, flow_stderr = run_ts(
             ["auth-mock-complete"],
             stdin_obj={
@@ -295,23 +296,25 @@ def main() -> int:
             assert c_bench == 0 and r_bench.get("found") is True
             read_times_ms.append((time.perf_counter() - t0) * 1000)
 
+        platform_name = sys.platform
         avg_read_ms = round(sum(read_times_ms) / len(read_times_ms), 1)
         k7_ok = code_cross == 0 and cross_res.get("passed") is True
         record(
             "K7",
-            "macOS/Linux Stdin Adapter Contracts + Windows Keyring Latency Benchmark",
+            f"macOS/Linux Stdin Adapter Contracts + {platform_name} Keyring Latency Benchmark",
             k7_ok,
-            f"cross_os_passed={cross_res.get('passed')}, win_keyring_get_avg_ms={avg_read_ms}ms (5 runs)",
+            f"cross_os_passed={cross_res.get('passed')}, {platform_name}_keyring_get_avg_ms={avg_read_ms}ms (5 runs)",
         )
 
         bundle_bytes = BUNDLE_PATH.stat().st_size
         summary = {
+            "platform": platform_name,
             "total": len(results),
             "passed": sum(1 for r in results if r["passed"]),
             "failed": sum(1 for r in results if not r["passed"]),
             "bundle_bytes": bundle_bytes,
-            "win_keyring_get_ms_avg": avg_read_ms,
-            "win_keyring_get_ms_runs": [round(t, 1) for t in read_times_ms],
+            "keyring_get_ms_avg": avg_read_ms,
+            "keyring_get_ms_runs": [round(t, 1) for t in read_times_ms],
             "cross_os_checks": cross_res.get("checks"),
             "results": results,
         }
@@ -321,14 +324,10 @@ def main() -> int:
 
     finally:
         # Guaranteed cleanup of synthetic test credentials in both engines
-        try:
+        with contextlib.suppress(Exception):
             _delete_token(home_namespace=isolated_ns)
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             run_ts(["keyring-delete", "--namespace", isolated_ns])
-        except Exception:
-            pass
         shutil.rmtree(SANDBOX_DIR, ignore_errors=True)
 
 
