@@ -58,6 +58,8 @@ const logger = createLogger("github_api");
 
 export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB (16,777,216)
 export const DEFAULT_TIMEOUT_MS = 30_000;
+export const MAX_PULL_CONTEXT_PAGES = 10;
+export const MAX_COMMIT_FILE_PAGES = 35;
 const MAX_ERROR_SNIPPET_BYTES = 65_536;
 
 export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -136,6 +138,40 @@ function snapshotScopeEqual(a: SnapshotScope, b: SnapshotScope): boolean {
   );
 }
 
+function setOwn<T>(obj: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(obj, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function getOwn<T>(obj: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function copyRecord(record: Readonly<Record<string, string>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(record)) {
+    setOwn(out, k, v);
+  }
+  return out;
+}
+
+/**
+ * Zod's `z.record` assigns keys via `obj[key] = val`, which silently drops `"__proto__"`
+ * when the value is a string. Restore validated own `"__proto__"` via `Object.defineProperty`.
+ */
+function preserveProtoKey(
+  parsed: Record<string, string>,
+  original: Readonly<Record<string, string>>,
+): void {
+  if (Object.hasOwn(original, "__proto__") && !Object.hasOwn(parsed, "__proto__")) {
+    setOwn(parsed, "__proto__", original["__proto__"]);
+  }
+}
+
 function filterRecord(
   record: Readonly<Record<string, string>>,
   predicate: (key: string, value: string) => boolean,
@@ -143,7 +179,7 @@ function filterRecord(
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(record)) {
     if (predicate(k, v)) {
-      out[k] = v;
+      setOwn(out, k, v);
     }
   }
   return out;
@@ -291,12 +327,15 @@ function validateGitHubApiPath(reqPath: string, requireReposPrefix: boolean): vo
       throw new TracefolioError("invalid_repository");
     }
     let decoded = segment;
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 4; pass++) {
       let next: string;
       try {
         next = decodeURIComponent(decoded);
       } catch {
-        throw new TracefolioError("invalid_repository");
+        if (pass === 0) {
+          throw new TracefolioError("invalid_repository");
+        }
+        break;
       }
       if (DECODED_CONTROL_OR_SLASH_SMUGGLE_RE.test(next)) {
         throw new TracefolioError("invalid_repository");
@@ -308,21 +347,27 @@ function validateGitHubApiPath(reqPath: string, requireReposPrefix: boolean): vo
       }
       if (next === decoded) break;
       decoded = next;
+      if (pass === 3) {
+        // Still changing after 4 decode passes -> nested percent-encoding smuggling.
+        throw new TracefolioError("invalid_repository");
+      }
     }
   }
 }
 
 function assertSafePathSegment(value: string, errorCode = "invalid_repository"): string {
+  const exitCode = errorCode === "invalid_repository" ? 2 : 3;
   if (
     typeof value !== "string" ||
     value.length === 0 ||
     value === "." ||
     value === ".." ||
     value.includes("/") ||
+    value.includes("%") ||
     RAW_UNSAFE_PATH_RE.test(value) ||
     value.includes("..")
   ) {
-    throw new TracefolioError(errorCode, "Operation could not be completed.", 3);
+    throw new TracefolioError(errorCode, "Operation could not be completed.", exitCode);
   }
   return value;
 }
@@ -346,6 +391,7 @@ async function readBoundedBytes(resp: Response, maxBytes: number): Promise<Buffe
     const n = Number(declared);
     if (Number.isFinite(n) && n > maxBytes) {
       await resp.body?.cancel().catch(() => undefined);
+      logger.warn("github_response_budget_exceeded", "github_response_budget");
       throw new TracefolioError("github_response_budget", "Operation could not be completed.", 3);
     }
   }
@@ -363,6 +409,7 @@ async function readBoundedBytes(resp: Response, maxBytes: number): Promise<Buffe
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => undefined);
+          logger.warn("github_response_budget_exceeded", "github_response_budget");
           throw new TracefolioError(
             "github_response_budget",
             "Operation could not be completed.",
@@ -546,6 +593,7 @@ export class GitHubHttpClient implements GitHubTransport {
         throw new TracefolioError("github_not_found", "Operation could not be completed.", 3);
       }
       if (resp.status === 401 || resp.status === 403) {
+        logger.warn("github_http_not_public", "github_not_public");
         throw new TracefolioError("github_not_public", "Operation could not be completed.", 3);
       }
       throw new TracefolioError("github_unavailable", "Operation could not be completed.", 3);
@@ -568,6 +616,7 @@ export class GitHubHttpClient implements GitHubTransport {
     try {
       data = JSON.parse(raw.toString("utf8"));
     } catch {
+      logger.warn("github_invalid_json", "github_invalid_json");
       throw new TracefolioError("github_invalid_json", "Operation could not be completed.", 3);
     }
     return { data, headers: respHeaders, byte_count: raw.byteLength };
@@ -617,11 +666,12 @@ export class GitHubHttpClient implements GitHubTransport {
     const includePrivate = options.includePrivate ?? false;
     const includeContributed = options.includeContributed ?? true;
     const perPage = options.perPage ?? 50;
+    const safePerPage = Number.isFinite(perPage) ? Math.trunc(perPage) : 50;
     const visibility = includePrivate ? "all" : "public";
     const affiliation = includeContributed
       ? "owner,collaborator,organization_member"
       : "owner";
-    const clampedPerPage = String(Math.max(1, Math.min(Math.trunc(perPage), 100)));
+    const clampedPerPage = String(Math.max(1, Math.min(safePerPage, 100)));
 
     const resp = await this.requestJson("/user/repos", {
       visibility,
@@ -643,20 +693,21 @@ export async function listRepositories(
   const includePrivate = options.includePrivate ?? false;
   const includeContributed = options.includeContributed ?? true;
   const perPage = options.perPage ?? 50;
+  const safePerPage = Number.isFinite(perPage) ? Math.trunc(perPage) : 50;
 
   if (options.transport) {
     if (typeof options.transport.listRepositories === "function") {
       return options.transport.listRepositories({
         includePrivate,
         includeContributed,
-        perPage,
+        perPage: safePerPage,
       });
     }
     const visibility = includePrivate ? "all" : "public";
     const affiliation = includeContributed
       ? "owner,collaborator,organization_member"
       : "owner";
-    const clampedPerPage = String(Math.max(1, Math.min(Math.trunc(perPage), 100)));
+    const clampedPerPage = String(Math.max(1, Math.min(safePerPage, 100)));
     const resp = await options.transport.getJson("/user/repos", {
       visibility,
       affiliation,
@@ -667,7 +718,7 @@ export async function listRepositories(
   }
 
   const client = new GitHubHttpClient(options);
-  return client.listRepositories({ includePrivate, includeContributed, perPage });
+  return client.listRepositories({ includePrivate, includeContributed, perPage: safePerPage });
 }
 
 /**
@@ -721,17 +772,20 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     const allowPrivate = req.source.kind === "github" && req.source.visibility === "private";
     if (isPrivate === true) {
       if (!allowPrivate) {
+        logger.warn("github_repo_not_public", "github_not_public");
         throw new TracefolioError(
           "github_not_public",
           "Repository is private. Reconnect with allow_private=True and private OAuth scope to opt in.",
-          3,
+          2,
         );
       }
     } else if (isPrivate !== false) {
-      throw new TracefolioError("github_not_public", "Operation could not be completed.", 3);
+      logger.warn("github_repo_not_public", "github_not_public");
+      throw new TracefolioError("github_not_public", "Operation could not be completed.", 2);
     }
     const fullName = typeof metadata.full_name === "string" ? metadata.full_name : "";
     if (fullName.toLowerCase() !== req.locator.toLowerCase()) {
+      logger.warn("github_repo_moved", "github_repository_moved");
       throw new TracefolioError("github_repository_moved");
     }
     return [prefix, metadata];
@@ -900,7 +954,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         continue;
       }
       if (node.type === "blob" && typeof node.sha === "string") {
-        treeBlobs[filePath] = node.sha;
+        setOwn(treeBlobs, filePath, node.sha);
       }
     }
     return [treeBlobs, limitations];
@@ -916,11 +970,16 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     // metadata trees whenever a missing entry could look like a deletion.
     const safeBase = assertSafePathSegment(base, "invalid_repository");
     const safeTarget = assertSafePathSegment(target, "invalid_repository");
-    const response = await this.get(req, `${prefix}/compare/${safeBase}...${safeTarget}`, {
-      page: "1",
-      per_page: "1",
-    });
+    const response = await this.get(
+      req,
+      `${prefix}/compare/${quoteSegment(safeBase)}...${quoteSegment(safeTarget)}`,
+      {
+        page: "1",
+        per_page: "1",
+      },
+    );
     if (!isPlainObject(response.data)) {
+      logger.warn("github_invalid_json", "github_invalid_json");
       throw new TracefolioError("github_invalid_json", "Operation could not be completed.", 3);
     }
     return response.data;
@@ -957,7 +1016,6 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     if (data.status !== "ahead") {
       return { status: "diverged", current_head: current };
     }
-    const hasFiles = Object.hasOwn(data, "files");
     const files = Array.isArray(data.files) ? data.files : [];
     const names = new Set<string>();
     for (const item of files) {
@@ -969,7 +1027,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         }
       }
     }
-    const incomplete = !hasFiles || files.length >= 300;
+    const incomplete = !Array.isArray(data.files) || files.length >= 300;
     const sortedNames = [...names].sort(compareCodePoints);
     return {
       status: "changed",
@@ -1008,7 +1066,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     if (data.status !== "ahead" || !Array.isArray(files) || files.length >= 300) {
       return this.snapshotTree(req, prefix, target);
     }
-    const blobs: Record<string, string> = { ...previous.inventory };
+    const blobs: Record<string, string> = copyRecord(previous.inventory);
     const limitations: string[] = [];
     // Compare does not provide the file mode. Walk the changed directories
     // only, caching each pinned tree so symlinks cannot turn into content.
@@ -1058,7 +1116,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         limitations.push("symlink_not_followed");
         delete blobs[filePath];
       } else if (entry?.type === "blob") {
-        blobs[filePath] = tree;
+        setOwn(blobs, filePath, tree);
       } else {
         return this.snapshotTree(req, prefix, target);
       }
@@ -1097,11 +1155,16 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         }
       }
       const skippedLims = sortedUnique(Object.values(cursor.skipped));
-      return CollectionResultSchema.parse({
+      logger.info("github_snapshot_completed");
+      const fastResult = CollectionResultSchema.parse({
         cursor,
         coverage: makeCoverage(req, current, skippedLims.length === 0, skippedLims),
         fast_path: true,
       });
+      preserveProtoKey(fastResult.cursor.inventory, previous.inventory);
+      preserveProtoKey(fastResult.cursor.skipped, previous.skipped);
+      preserveProtoKey(fastResult.cursor.path_attributions, previous.path_attributions);
+      return fastResult;
     }
 
     const target = previous.target && previous.pending.length > 0 ? previous.target : current;
@@ -1111,8 +1174,8 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
 
     let baseline: Record<string, string> =
       previous.target === target && previous.pending.length > 0
-        ? { ...previous.baseline }
-        : { ...previous.inventory };
+        ? copyRecord(previous.baseline)
+        : copyRecord(previous.inventory);
     // Commit collection saves a completed SHA without per-file hashes. Rebuild
     // the comparison tree only when HEAD advances or the selected scope changes.
     if (previous.head && Object.keys(baseline).length === 0 && !previous.target) {
@@ -1125,16 +1188,16 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     let skipped: Record<string, string>;
     if (previous.target === target && previous.pending.length > 0) {
       names = previous.pending.filter((p) => Object.hasOwn(treeBlobs, p));
-      inventory = { ...previous.inventory };
+      inventory = copyRecord(previous.inventory);
       skipped = filterRecord(previous.skipped, (p) => Object.hasOwn(treeBlobs, p));
     } else {
       names = Object.keys(treeBlobs)
         .sort(compareCodePoints)
-        .filter((p) => baseline[p] !== treeBlobs[p]);
-      inventory = filterRecord(treeBlobs, (p, sha) => baseline[p] === sha);
+        .filter((p) => getOwn(baseline, p) !== getOwn(treeBlobs, p));
+      inventory = filterRecord(treeBlobs, (p, sha) => getOwn(baseline, p) === sha);
       skipped = filterRecord(
         previous.skipped,
-        (p) => Object.hasOwn(treeBlobs, p) && baseline[p] === treeBlobs[p],
+        (p) => Object.hasOwn(treeBlobs, p) && getOwn(baseline, p) === getOwn(treeBlobs, p),
       );
     }
 
@@ -1167,11 +1230,11 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     const retry: string[] = [];
     for (let idx = 0; idx < names.length; idx++) {
       const filePath = names[idx];
-      const blobSha = treeBlobs[filePath];
+      const blobSha = getOwn(treeBlobs, filePath)!;
       try {
         const [text, metadata] = await this.readBlob(req, prefix, blobSha, filePath);
         const attr = (
-          Object.hasOwn(pathAttributions, filePath) ? pathAttributions[filePath] : "unverified"
+          getOwn(pathAttributions, filePath) ?? "unverified"
         ) as EvidenceRecord["attribution"];
         records.push(
           makeEvidence(req, target, filePath, text, {
@@ -1180,7 +1243,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
             ...extractEvidenceMeta(metadata),
           }),
         );
-        inventory[filePath] = blobSha;
+        setOwn(inventory, filePath, blobSha);
         delete skipped[filePath];
         invalidated.push(filePath);
       } catch (error) {
@@ -1189,8 +1252,8 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         }
         limitations.push(error.code);
         if (isPermanentContentError(error.code)) {
-          inventory[filePath] = blobSha;
-          skipped[filePath] = error.code;
+          setOwn(inventory, filePath, blobSha);
+          setOwn(skipped, filePath, error.code);
           continue;
         }
         const retryAfter = getRetryAfterFromError(error);
@@ -1280,7 +1343,8 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
       last_activity_at: lastAt,
       activity_source: activitySrc,
     });
-    return CollectionResultSchema.parse({
+    logger.info("github_snapshot_completed");
+    const result = CollectionResultSchema.parse({
       warnings: sortedUnique(warnings),
       cursor,
       evidence: records,
@@ -1288,6 +1352,13 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
       invalidated_paths: sortedUnique(invalidated),
       changed: records.length > 0,
     });
+    preserveProtoKey(result.cursor.inventory, inventory);
+    if (pending.length > 0) {
+      preserveProtoKey(result.cursor.baseline, baseline);
+    }
+    preserveProtoKey(result.cursor.skipped, skipped);
+    preserveProtoKey(result.cursor.path_attributions, pathAttributions);
+    return result;
   }
 
   private async pullContext(
@@ -1309,6 +1380,10 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         });
         if (!Array.isArray(response.data)) {
           warnings.push("pull_request_context_unavailable");
+          logger.warn("pull_context_unavailable", "pull_request_context_unavailable");
+          break;
+        }
+        if (response.data.length === 0) {
           break;
         }
         for (const pr of response.data) {
@@ -1325,11 +1400,17 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         if (!(response.headers.link ?? "").includes('rel="next"')) {
           break;
         }
+        if (page >= MAX_PULL_CONTEXT_PAGES) {
+          warnings.push("pull_request_context_unavailable");
+          logger.warn("pull_context_pagination_capped", "pull_request_context_unavailable");
+          break;
+        }
         page += 1;
       }
     } catch (err) {
       if (err instanceof TracefolioError) {
         warnings.push("pull_request_context_unavailable");
+        logger.warn("pull_context_unavailable", "pull_request_context_unavailable");
       } else {
         throw err;
       }
@@ -1371,6 +1452,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
           });
         }
       }
+      logger.info("github_collect_completed");
       return CollectionResultSchema.parse({
         cursor,
         coverage: makeCoverage(req, current, true),
@@ -1400,7 +1482,11 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
           try {
             const safeBase = assertSafePathSegment(base, "invalid_repository");
             const safeTarget = assertSafePathSegment(target, "invalid_repository");
-            response = await this.get(req, `${prefix}/compare/${safeBase}...${safeTarget}`, params);
+            response = await this.get(
+              req,
+              `${prefix}/compare/${quoteSegment(safeBase)}...${quoteSegment(safeTarget)}`,
+              params,
+            );
             status = isPlainObject(response.data) ? response.data.status : null;
           } catch (error) {
             if (error instanceof TracefolioError && error.code === "github_not_found") {
@@ -1415,6 +1501,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
             remaining = [];
             page = 1;
             warnings.push("history_reconciled");
+            logger.warn("github_history_reconciled", "history_reconciled");
             response = await this.get(req, `${prefix}/commits`, {
               sha: target,
               per_page: "100",
@@ -1480,16 +1567,26 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
           const files: unknown[] = Array.isArray(data.files) ? [...data.files] : [];
           let filePage = 1;
           while ((detail.headers.link ?? "").includes('rel="next"') && files.length < 3000) {
+            if (filePage >= MAX_COMMIT_FILE_PAGES) {
+              logger.warn("commit_files_pagination_capped", "github_file_cap");
+              throw new TracefolioError("github_file_cap", "Operation could not be completed.", 3);
+            }
             filePage += 1;
             detail = await this.get(req, `${prefix}/commits/${quoteSegment(safeSha)}`, {
               per_page: "100",
               page: String(filePage),
             });
-            if (isPlainObject(detail.data) && Array.isArray(detail.data.files)) {
-              files.push(...detail.data.files);
+            const pageFiles =
+              isPlainObject(detail.data) && Array.isArray(detail.data.files)
+                ? detail.data.files
+                : [];
+            if (pageFiles.length === 0) {
+              break;
             }
+            files.push(...pageFiles);
           }
           if (files.length >= 3000) {
+            logger.warn("commit_files_pagination_capped", "github_file_cap");
             throw new TracefolioError("github_file_cap", "Operation could not be completed.", 3);
           }
 
@@ -1624,6 +1721,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
       last_activity_at: lastAt,
       activity_source: activitySrc,
     });
+    logger.info("github_collect_completed");
     return CollectionResultSchema.parse({
       cursor,
       evidence: records,
