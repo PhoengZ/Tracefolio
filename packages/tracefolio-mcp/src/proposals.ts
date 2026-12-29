@@ -382,6 +382,7 @@ function applyProposalLocked(
         typeof data !== "object" ||
         data === null ||
         Array.isArray(data) ||
+        !Object.hasOwn(data, "project_id") ||
         (data as Record<string, unknown>).project_id !== project.project_id
       ) {
         logger.warn("apply_proposal_failed", "foreign_collection_reference");

@@ -1272,3 +1272,104 @@ test("investigation and proposals write zero bytes to stdout", () => {
     fs.rmSync(fx.tmp, { recursive: true, force: true });
   }
 });
+
+test("extractSemanticSymbols resists CWE-1333 ReDoS on 50k-char adversarial inputs across all languages", () => {
+  const cases: Array<[string, string]> = [
+    ["adv.py", `${" ".repeat(25000)}${"\n".repeat(25000)}async   def   `],
+    ["adv.ipynb", `${" ".repeat(25000)}${"\n".repeat(25000)}### `],
+    ["adv.go", `func (${" ".repeat(25000)}\n${"x".repeat(25000)}`],
+    ["adv.ts", `${" ".repeat(25000)}${"\n".repeat(25000)}export default async `],
+    ["adv.js", `${" ".repeat(25000)}${"\n".repeat(25000)}export const `],
+    ["adv.java", `${"public \n".repeat(7200)}!`],
+    ["adv2.java", `public ${"static ".repeat(7200)}!`],
+    ["adv3.java", `public ${"a ".repeat(25000)}!`],
+    ["adv.proto", `${" ".repeat(25000)}${"\n".repeat(25000)}rpc `],
+    ["adv.sql", `CREATE ${" ".repeat(50000)}!`],
+    ["adv.yaml", `${" ".repeat(25000)}${"\n".repeat(25000)}/api/v1:`],
+    ["adv.md", `${" ".repeat(25000)}${"\n".repeat(25000)}## `],
+  ];
+
+  for (const [filePath, payload] of cases) {
+    const start = performance.now();
+    extractSemanticSymbols(filePath, payload);
+    const elapsedMs = performance.now() - start;
+    assert.ok(
+      elapsedMs < 50,
+      `ReDoS regression on ${filePath}: took ${elapsedMs.toFixed(1)} ms (limit 50 ms)`,
+    );
+  }
+});
+
+test("semanticOutlinePayload trims multi-byte UTF-8 boundaries cleanly without emitting U+FFFD", () => {
+  const thaiPayload = `// ${"กขค".repeat(300)}\n`;
+  const emojiPayload = `// ${"🚀✨".repeat(300)}\n`;
+
+  for (const [name, payload] of [
+    ["thai.ts", thaiPayload],
+    ["emoji.ts", emojiPayload],
+  ] as const) {
+    for (const budget of [181, 182, 183, 184, 200, 201, 202, 203]) {
+      const out = semanticOutlinePayload(name, payload, budget);
+      assert.ok(out.includes("...[truncated]..."), `Expected truncation for ${name} budget=${budget}`);
+      assert.equal(
+        out.includes("\uFFFD"),
+        false,
+        `Found U+FFFD replacement character in ${name} budget=${budget}`,
+      );
+    }
+  }
+});
+
+test("extendPacket logs structured error on unexpected provider crash and releases lock", async () => {
+  const fx = setupFixture();
+  const stderrChunks: string[] = [];
+  const origStderr = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as typeof process.stderr.write;
+
+  try {
+    seedEvidenceAndLedger(
+      fx.store,
+      fx.cfg,
+      [{ path: "one.py", payload: "checkpoint = 1\n", revision: "rev-1" }],
+      { inventory: { "one.py": "a".repeat(64), "extra.py": "b".repeat(64) } },
+    );
+    const pkt = fx.store.readPacket(createPacket(fx.store, "demo").packet_id!);
+    const req = fx.store.sourceRequest("demo", "code");
+    const crashingProvider: SourceProvider = {
+      checkUpdates: () => ({}),
+      scanPaths: () => [],
+      collectSource: () => {
+        throw new Error("not used");
+      },
+      readContext: async () => {
+        throw new Error("boom provider crash");
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        extendPacket(
+          fx.store,
+          { source_request: req, revision: "rev-1", path: "extra.py", packet_id: pkt.packet_id },
+          { providers: { local_directory: crashingProvider } },
+        ),
+      /boom provider crash/,
+    );
+
+    const logs = stderrChunks.join("");
+    assert.ok(logs.includes('"action":"extend_packet_provider_error"'));
+    assert.ok(logs.includes('"error_code":"provider_failure"'));
+    assert.equal(logs.includes("boom provider crash"), false);
+
+    // Project lock must have been cleanly released in finally
+    fx.store.withLock("demo", () => {
+      assert.ok(true);
+    });
+  } finally {
+    process.stderr.write = origStderr;
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
