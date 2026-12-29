@@ -302,20 +302,94 @@ function getHeaderCaseInsensitive(
   return "";
 }
 
-function roundHalfToEven(value: number, digits: number): number {
-  const factor = 10 ** digits;
-  const scaled = value * factor;
-  const floor = Math.floor(scaled);
-  const diff = scaled - floor;
-  let rounded: number;
-  if (diff === 0.5) {
-    rounded = floor % 2 === 0 ? floor : floor + 1;
-  } else if (diff < 0.5) {
-    rounded = floor;
-  } else {
-    rounded = floor + 1;
+const SAFE_GIT_REVISION_RE = /^[A-Za-z0-9][A-Za-z0-9._/@-]{0,255}$/;
+const UNSAFE_GITHUB_PATH_RE = /[\s?#%\\\x00-\x1f\x7f]/;
+
+/**
+ * Validate a Git revision/SHA before passing it to `git` subprocesses or GitHub API URLs.
+ * Rejects empty strings, leading `-`, whitespace, control/NUL chars, `..`, `@{`, `?`, `#`, `%`, `\`.
+ */
+export function assertSafeGitRevision(
+  value: string,
+  errorCode = "git_read_failed",
+): string {
+  const exitCode =
+    errorCode === "git_read_failed" ? 4 : errorCode === "invalid_repository" ? 2 : 3;
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.startsWith("-") ||
+    value.includes("..") ||
+    value.includes("@{") ||
+    UNSAFE_GITHUB_PATH_RE.test(value) ||
+    !SAFE_GIT_REVISION_RE.test(value)
+  ) {
+    throw new TracefolioError(errorCode, "Operation could not be completed.", exitCode);
   }
-  return rounded / factor;
+  return value;
+}
+
+function assertSafeGitHubPathRevision(value: string): string {
+  const safe = assertSafeGitRevision(value, "invalid_repository");
+  if (safe.includes("/")) {
+    throw new TracefolioError("invalid_repository");
+  }
+  return safe;
+}
+
+/**
+ * Exact IEEE-754 binary64-to-decimal half-to-even rounding using DataView + BigInt.
+ * Matches Python `round(value, digits)` with zero mismatches.
+ */
+export function roundHalfToEven(value: number, digits = 2): number {
+  if (!Number.isFinite(value) || value === 0) {
+    return value;
+  }
+  const d = Math.trunc(digits);
+  const buf = new ArrayBuffer(8);
+  const view = new DataView(buf);
+  view.setFloat64(0, value, false);
+  const bits = view.getBigUint64(0, false);
+  const sign = bits >> 63n;
+  const biasedExp = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & 0xfffffffffffffn;
+
+  const mantissa = biasedExp === 0 ? frac : (1n << 52n) | frac;
+  const exp2 = biasedExp === 0 ? -1074 : biasedExp - 1075;
+
+  // Already an exact integer and rounding to >= 0 fractional digits is a no-op.
+  if (exp2 >= 0 && d >= 0) {
+    return value;
+  }
+
+  let num = mantissa;
+  let den = 1n;
+  if (d > 0) {
+    num *= 10n ** BigInt(d);
+  } else if (d < 0) {
+    den *= 10n ** BigInt(-d);
+  }
+  if (exp2 > 0) {
+    num <<= BigInt(exp2);
+  } else if (exp2 < 0) {
+    den <<= BigInt(-exp2);
+  }
+
+  const q = num / den;
+  const r = num % den;
+  const twiceR = r * 2n;
+  let rounded = q;
+  if (twiceR > den) {
+    rounded = q + 1n;
+  } else if (twiceR === den && (q & 1n) === 1n) {
+    rounded = q + 1n;
+  }
+
+  const prefix = sign === 1n ? "-" : "";
+  if (d === 0) {
+    return Number(`${prefix}${rounded}`);
+  }
+  return Number(`${prefix}${rounded}e${-d}`);
 }
 
 function sortedCountRecord(counts: ReadonlyMap<string, number>): Record<string, number> {
@@ -418,7 +492,8 @@ export function parseCoauthorTrailers(
   const normalizedOwners = lowercaseSet(ownerEmails);
   let hasHuman = false;
   let hasAi = false;
-  for (const match of (message || "").matchAll(COAUTHOR_RE)) {
+  const coauthorRe = new RegExp(COAUTHOR_RE.source, COAUTHOR_RE.flags);
+  for (const match of (message || "").matchAll(coauthorRe)) {
     const name = (match[1] ?? "").trim();
     const email = (match[2] ?? "").trim();
     if (isAiAssistantTrailer(name, email)) {
@@ -543,14 +618,15 @@ export function indexLocalGitPaths(
   gitFn: GitExecFn = execLocalGit,
   options: IndexLocalGitOptions = {},
 ): SourceAuthorshipIndex {
+  const safeRevision = assertSafeGitRevision(revision, "git_read_failed");
   const ownerEmails = lowercaseSet(options.ownerEmailsOverride ?? req.owner_emails);
-  const index = new SourceAuthorshipIndex(req.source.source_id, "local_git", revision);
+  const index = new SourceAuthorshipIndex(req.source.source_id, "local_git", safeRevision);
 
   let treePaths: string[];
   if (options.treePaths !== undefined && options.treePaths !== null) {
     treePaths = [...options.treePaths];
   } else {
-    const rawTree = gitFn(req, ["ls-tree", "-r", "-z", revision], { optional: true });
+    const rawTree = gitFn(req, ["ls-tree", "-r", "-z", safeRevision, "--"], { optional: true });
     const scopedTree: string[] = [];
     if (rawTree) {
       for (const entry of rawTree.toString("utf8").split("\0")) {
@@ -571,7 +647,9 @@ export function indexLocalGitPaths(
       "--numstat",
       "--no-renames",
       "--format=%x1e%H%x1f%ae%x1f%P%x1f%B%x1d",
-      revision,
+      "--end-of-options",
+      safeRevision,
+      "--",
     ],
     { optional: true },
   );
@@ -941,6 +1019,7 @@ export async function indexGithubPublicPaths(
   treePaths: readonly string[],
   options: IndexGitHubPublicOptions = {},
 ): Promise<SourceAuthorshipIndex> {
+  const safeRevision = assertSafeGitHubPathRevision(revision);
   const provider = resolveGitHubProvider(providerOrTransport);
   const ownerEmails = lowercaseSet(options.ownerEmailsOverride ?? req.owner_emails);
   const effGithubId =
@@ -955,7 +1034,7 @@ export async function indexGithubPublicPaths(
   let prefix = options.prefix ?? null;
 
   const hasIdentity = ownerEmails.size > 0 || effGithubId !== null;
-  const index = new SourceAuthorshipIndex(req.source.source_id, "github_public", revision);
+  const index = new SourceAuthorshipIndex(req.source.source_id, "github_public", safeRevision);
 
   if (effGithubId !== null && effLogin) {
     index.derived_owner_emails.add(
@@ -979,7 +1058,7 @@ export async function indexGithubPublicPaths(
   try {
     for (let page = 1; page <= maxHistoryPages; page++) {
       const resp = await provider.get(req, `${prefix}/commits`, {
-        sha: revision,
+        sha: safeRevision,
         per_page: "100",
         page: String(page),
       });
@@ -1265,7 +1344,8 @@ export async function indexGithubPublicPaths(
   if (!apiInterrupted) {
     for (const sha of mixedOwnerShas) {
       try {
-        const detail = await provider.get(req, `${prefix}/commits/${sha}`, {
+        const safeSha = assertSafeGitHubPathRevision(sha);
+        const detail = await provider.get(req, `${prefix}/commits/${safeSha}`, {
           per_page: "100",
           page: "1",
         });
@@ -1385,6 +1465,9 @@ export function updateLocalGitPathsIncremental(
   gitFn: GitExecFn = execLocalGit,
   options: UpdateLocalGitPathsOptions,
 ): [Record<string, string>, AuthorshipMode | null] {
+  const safeTargetSha = assertSafeGitRevision(targetSha, "git_read_failed");
+  const safeBaseSha =
+    baseSha !== null ? assertSafeGitRevision(baseSha, "git_read_failed") : null;
   const { treePaths, selectedPaths, previousMode, previousAttributions } = options;
   const treeSet = new Set(treePaths);
   const cached: Record<string, string> = {};
@@ -1399,7 +1482,7 @@ export function updateLocalGitPathsIncremental(
   const normalizedPrevMode = isKnownAuthorshipMode(previousMode) ? previousMode : null;
 
   if (
-    baseSha === targetSha &&
+    safeBaseSha === safeTargetSha &&
     (normalizedPrevMode === "solo_owner" ||
       normalizedPrevMode === "other_only" ||
       selectedPaths.every((p) => Object.hasOwn(cached, p)))
@@ -1417,9 +1500,10 @@ export function updateLocalGitPathsIncremental(
   }
 
   if (
-    baseSha &&
+    safeBaseSha &&
     normalizedPrevMode !== null &&
-    gitFn(req, ["merge-base", "--is-ancestor", baseSha, targetSha], { optional: true }) !== null
+    gitFn(req, ["merge-base", "--is-ancestor", safeBaseSha, safeTargetSha], { optional: true }) !==
+      null
   ) {
     const rawLog = gitFn(
       req,
@@ -1428,7 +1512,9 @@ export function updateLocalGitPathsIncremental(
         "--numstat",
         "--no-renames",
         "--format=%x1e%H%x1f%ae%x1f%P%x1f%B%x1d",
-        `${baseSha}..${targetSha}`,
+        "--end-of-options",
+        `${safeBaseSha}..${safeTargetSha}`,
+        "--",
       ],
       { optional: true },
     );
@@ -1536,6 +1622,8 @@ export async function updateGithubPublicPathsIncremental(
   targetSha: string,
   options: UpdateGitHubPathsOptions,
 ): Promise<[Record<string, string>, AuthorshipMode | null]> {
+  const safeTargetSha = assertSafeGitHubPathRevision(targetSha);
+  const safeBaseSha = baseSha !== null ? assertSafeGitHubPathRevision(baseSha) : null;
   const provider = resolveGitHubProvider(providerOrTransport);
   const {
     treePaths,
@@ -1560,7 +1648,7 @@ export async function updateGithubPublicPathsIncremental(
 
   // Same target revision (e.g. resuming pending files): reuse cache with 0 API calls.
   if (
-    baseSha === targetSha &&
+    safeBaseSha === safeTargetSha &&
     (normalizedPrevMode === "solo_owner" ||
       normalizedPrevMode === "other_only" ||
       selectedPaths.every((p) => Object.hasOwn(cached, p)))
@@ -1577,12 +1665,12 @@ export async function updateGithubPublicPathsIncremental(
     return [cached, normalizedPrevMode];
   }
 
-  if (baseSha && normalizedPrevMode !== null) {
+  if (safeBaseSha && normalizedPrevMode !== null) {
     try {
       if (prefix === null) {
         [prefix] = await provider.getRepository(req);
       }
-      const resp = await provider.get(req, `${prefix}/compare/${baseSha}...${targetSha}`);
+      const resp = await provider.get(req, `${prefix}/compare/${safeBaseSha}...${safeTargetSha}`);
       const data = isPlainObject(resp.data) ? resp.data : {};
       const status = typeof data.status === "string" ? data.status : null;
       const commits = Array.isArray(data.commits) ? data.commits : [];
@@ -1630,7 +1718,8 @@ export async function updateGithubPublicPathsIncremental(
           let detailOk = true;
           for (const meta of nonMerge) {
             try {
-              const detail = await provider.get(req, `${prefix}/commits/${meta.sha}`, {
+              const safeCommitSha = assertSafeGitHubPathRevision(meta.sha);
+              const detail = await provider.get(req, `${prefix}/commits/${safeCommitSha}`, {
                 per_page: "100",
                 page: "1",
               });
@@ -1860,8 +1949,9 @@ async function githubTreePaths(
   req: SourceRequest,
   revision: string,
 ): Promise<[string[], string[]]> {
+  const safeRevision = assertSafeGitHubPathRevision(revision);
   const [prefix] = await provider.getRepository(req);
-  const treeResp = await provider.get(req, `${prefix}/git/trees/${revision}`, {
+  const treeResp = await provider.get(req, `${prefix}/git/trees/${safeRevision}`, {
     recursive: "1",
   });
   const treeData = treeResp.data;
@@ -1921,7 +2011,7 @@ async function readBoundedBytes(resp: Response, limit: number): Promise<Buffer> 
   return Buffer.concat(chunks, total);
 }
 
-class DefaultGitHubAuthorshipTransport implements GitHubAuthorshipTransport {
+export class DefaultGitHubAuthorshipTransport implements GitHubAuthorshipTransport {
   private readonly apiBase: string;
   private readonly timeoutMs: number;
   private readonly responseLimit: number;
@@ -2011,7 +2101,7 @@ class DefaultGitHubAuthorshipTransport implements GitHubAuthorshipTransport {
     if (
       typeof reqPath !== "string" ||
       !reqPath.startsWith("/repos/") ||
-      /\s/.test(reqPath) ||
+      UNSAFE_GITHUB_PATH_RE.test(reqPath) ||
       reqPath.split("/").includes("..")
     ) {
       throw new TracefolioError("invalid_repository");
@@ -2059,6 +2149,7 @@ export async function auditProjects(
   registry: RouteRegistry,
   options: AuditProjectsOptions = {},
 ): Promise<AuthorshipAuditReport> {
+  logger.info(`audit_started:projects=${registry.projects.length}`);
   const config = store.config;
   const gitFn = options.gitExec ?? execLocalGit;
   const hasGithubSources = registry.projects.some(
@@ -2355,7 +2446,8 @@ export async function auditProjects(
             const req = store.sourceRequest(project.project_id, rec.source_id);
             const provider = createGitHubAuthorshipProvider(ghClient);
             const [prefix] = await provider.getRepository(req);
-            const detail = await provider.get(req, `${prefix}/commits/${rec.revision}`);
+            const safeCommitRev = assertSafeGitHubPathRevision(rec.revision);
+            const detail = await provider.get(req, `${prefix}/commits/${safeCommitRev}`);
             if (isPlainObject(detail.data) && typeof detail.data.sha === "string" && detail.data.sha) {
               meta = recordGitHubCommit(detail.data, {
                 ownerEmails: effectiveEmails,
@@ -2521,6 +2613,14 @@ export async function auditProjects(
     }
   }
 
+  const statusCounts = { audited: 0, disabled: 0, pending: 0, error: 0 };
+  for (const p of projectAudits) {
+    statusCounts[p.status] += 1;
+  }
+  logger.info(
+    `audit_completed:projects=${registry.projects.length},audited=${statusCounts.audited},disabled=${statusCounts.disabled},pending=${statusCounts.pending},error=${statusCounts.error}`,
+  );
+
   return AuthorshipAuditReportSchema.parse({
     scope:
       "Two-layer authorship audit: Layer 1 per-component/per-path non-merge commit metadata " +
@@ -2598,6 +2698,15 @@ export function exportAudit(
   store.withLock("export-writer", () => {
     rejectLinks(targetPath);
     rejectLinks(exportRoot);
-    store.atomicJson(resolvedTarget, validatedReport);
+    const lockedTarget = resolvePathPermissive(targetPath);
+    const lockedExportRoot = resolvePathPermissive(exportRoot);
+    rejectLinks(lockedTarget);
+    if (!isStrictlyInside(lockedTarget, lockedExportRoot)) {
+      throw new TracefolioError(
+        "unsafe_export",
+        "Export must be inside the private state's exports directory.",
+      );
+    }
+    store.atomicJson(lockedTarget, validatedReport);
   });
 }

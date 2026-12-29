@@ -26,7 +26,9 @@ import {
   AI_EMAIL_PATTERNS,
   AI_NAME_PATTERNS,
   COAUTHOR_RE,
+  DefaultGitHubAuthorshipTransport,
   LOW_SIGNAL_BASENAMES,
+  assertSafeGitRevision,
   auditProjects,
   classifyCommitAttribution,
   componentKey,
@@ -37,6 +39,7 @@ import {
   indexLocalGitPaths,
   isLowSignalPath,
   parseCoauthorTrailers,
+  roundHalfToEven,
   updateGithubPublicPathsIncremental,
   updateLocalGitPathsIncremental,
   type GitHubApiResponse,
@@ -1185,4 +1188,270 @@ test("updateGithubPublicPathsIncremental uses /compare fast-path for solo_owner 
   assert.equal(mixedMode, "mixed");
   assert.equal(mixedMap["src/a.ts"], "shared");
   assert.equal(mixedMap["src/peer.ts"], "other");
+});
+
+test("assertSafeGitRevision and git/GitHub callers block argument injection and URL smuggling before invoking git or fetch", async () => {
+  // Valid revisions pass
+  assert.equal(assertSafeGitRevision("main"), "main");
+  assert.equal(assertSafeGitRevision("a".repeat(40)), "a".repeat(40));
+  assert.equal(assertSafeGitRevision("refs/heads/feat/ts-08"), "refs/heads/feat/ts-08");
+  assert.equal(assertSafeGitRevision("v1.2.3-rc.1"), "v1.2.3-rc.1");
+
+  // Dangerous revisions rejected
+  const unsafeRevs = [
+    "",
+    "--output=/tmp/pwn",
+    "-n1",
+    "HEAD..main",
+    "HEAD@{0}",
+    "main?per_page=1",
+    "main#frag",
+    "main%2e%2e",
+    "main\\evil",
+    "main with space",
+    "main\n--exec",
+    "main\0null",
+    "a".repeat(257),
+  ];
+  for (const bad of unsafeRevs) {
+    assert.throws(
+      () => assertSafeGitRevision(bad),
+      (err: unknown) => err instanceof TracefolioError && err.code === "git_read_failed",
+      `Expected assertSafeGitRevision to reject ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // indexLocalGitPaths & updateLocalGitPathsIncremental must reject BEFORE calling gitFn
+  const registry = RouteRegistrySchema.parse({
+    state_dir_env: null,
+    projects: [
+      {
+        project_id: "demo",
+        title: "Demo",
+        context: "Demo",
+        sources: [
+          {
+            source_id: "repo",
+            kind: "local_git",
+            collection_mode: "snapshot",
+            root_path: "/synthetic/repo",
+            include_paths: ["**/*.ts"],
+          },
+        ],
+      },
+    ],
+  });
+  const localReq = {
+    project_id: "demo",
+    source: registry.projects[0].sources[0],
+    locator: "/synthetic/repo",
+    limits: registry.limits,
+    policy: createPrivacyPolicy([]),
+    owner_emails: new Set([OWNER_EMAIL]),
+    owner_github_id: null,
+    owner_github_login: null,
+    snapshot_scope: { include_dirs: [], exclude_dirs: [] },
+  };
+
+  let gitCalled = false;
+  const spyGit = () => {
+    gitCalled = true;
+    return Buffer.from("");
+  };
+  assert.throws(
+    () => indexLocalGitPaths(localReq, "--output=/tmp/pwn", spyGit),
+    (err: unknown) => err instanceof TracefolioError && err.code === "git_read_failed",
+  );
+  assert.equal(gitCalled, false, "gitFn must NOT be invoked for leading-dash revision");
+
+  assert.throws(
+    () =>
+      updateLocalGitPathsIncremental(localReq, "--upload-pack=evil", "a".repeat(40), spyGit, {
+        treePaths: ["a.ts"],
+        selectedPaths: ["a.ts"],
+        previousMode: "solo_owner",
+        previousAttributions: {},
+      }),
+    (err: unknown) => err instanceof TracefolioError && err.code === "git_read_failed",
+  );
+  assert.equal(gitCalled, false, "gitFn must NOT be invoked for unsafe baseSha");
+
+  // Verify git log and ls-tree pass --end-of-options / -- delimiters
+  const recordedGitArgs: Array<readonly string[]> = [];
+  const captureGit = (_req: unknown, args: readonly string[]) => {
+    recordedGitArgs.push(args);
+    return Buffer.from("");
+  };
+  indexLocalGitPaths(localReq, "a".repeat(40), captureGit);
+  const lsTreeCall = recordedGitArgs.find((a) => a[0] === "ls-tree");
+  const logCall = recordedGitArgs.find((a) => a[0] === "log");
+  assert.ok(lsTreeCall && lsTreeCall[lsTreeCall.length - 1] === "--");
+  assert.ok(logCall && logCall.includes("--end-of-options") && logCall[logCall.length - 1] === "--");
+
+  // DefaultGitHubAuthorshipTransport.getJson rejects ?, #, %, \, control chars before fetch
+  const transport = new DefaultGitHubAuthorshipTransport({ apiBase: "http://127.0.0.1:1" });
+  for (const badPath of [
+    "/repos/org/repo/commits?per_page=1",
+    "/repos/org/repo/commits#frag",
+    "/repos/org/repo/%2e%2e/secret",
+    "/repos/org/repo\\evil",
+    "/repos/org/repo\nX-Injected: 1",
+    "/repos/org/repo/commits\0",
+  ]) {
+    await assert.rejects(
+      () => transport.getJson(badPath),
+      (err: unknown) => err instanceof TracefolioError && err.code === "invalid_repository",
+      `Expected getJson to reject ${JSON.stringify(badPath)}`,
+    );
+  }
+
+  // indexGithubPublicPaths & updateGithubPublicPathsIncremental reject smuggled SHAs before transport
+  const ghRegistry = RouteRegistrySchema.parse({
+    state_dir_env: null,
+    projects: [
+      {
+        project_id: "gh",
+        title: "GH",
+        context: "GH",
+        sources: [
+          {
+            source_id: "main",
+            kind: "github_public",
+            collection_mode: "snapshot",
+            repository: "org/repo",
+            include_paths: ["**/*.ts"],
+          },
+        ],
+      },
+    ],
+  });
+  const ghReq = {
+    project_id: "gh",
+    source: ghRegistry.projects[0].sources[0],
+    locator: "org/repo",
+    limits: ghRegistry.limits,
+    policy: createPrivacyPolicy([]),
+    owner_emails: new Set([OWNER_EMAIL]),
+    owner_github_id: OWNER_GH_ID,
+    owner_github_login: "owner",
+    snapshot_scope: { include_dirs: [], exclude_dirs: [] },
+  };
+  let transportCalled = false;
+  const spyTransport: GitHubAuthorshipTransport = {
+    getJson() {
+      transportCalled = true;
+      return { data: {} };
+    },
+  };
+  await assert.rejects(
+    () => indexGithubPublicPaths(spyTransport, ghReq, "abc?foo=1", ["a.ts"]),
+    (err: unknown) => err instanceof TracefolioError && err.code === "invalid_repository",
+  );
+  assert.equal(transportCalled, false);
+  await assert.rejects(
+    () =>
+      updateGithubPublicPathsIncremental(spyTransport, ghReq, "abc#frag", "b".repeat(40), {
+        treePaths: ["a.ts"],
+        selectedPaths: ["a.ts"],
+        previousMode: "solo_owner",
+        previousAttributions: {},
+      }),
+    (err: unknown) => err instanceof TracefolioError && err.code === "invalid_repository",
+  );
+  assert.equal(transportCalled, false);
+});
+
+test("roundHalfToEven matches exact IEEE-754 binary-to-decimal rounding (1/40, 3/40, 7/40, 9/40, negative, zero, non-finite)", () => {
+  assert.equal(roundHalfToEven(1 / 40, 2), 0.03);
+  assert.equal(roundHalfToEven(3 / 40, 2), 0.07);
+  assert.equal(roundHalfToEven(7 / 40, 2), 0.17);
+  assert.equal(roundHalfToEven(9 / 40, 2), 0.23);
+  assert.equal(roundHalfToEven(1 / 8, 2), 0.12);
+  assert.equal(roundHalfToEven(3 / 8, 2), 0.38);
+  assert.equal(roundHalfToEven(5 / 8, 2), 0.62);
+  assert.equal(roundHalfToEven(-1 / 40, 2), -0.03);
+  assert.equal(roundHalfToEven(-3 / 40, 2), -0.07);
+  assert.equal(roundHalfToEven(0, 2), 0);
+  assert.equal(Object.is(roundHalfToEven(-0, 2), -0), true);
+  assert.equal(Number.isNaN(roundHalfToEven(Number.NaN, 2)), true);
+  assert.equal(roundHalfToEven(Number.POSITIVE_INFINITY, 2), Number.POSITIVE_INFINITY);
+  assert.equal(roundHalfToEven(Number.NEGATIVE_INFINITY, 2), Number.NEGATIVE_INFINITY);
+});
+
+test("parseCoauthorTrailers is unaffected by external COAUTHOR_RE.lastIndex mutation", () => {
+  const owners = new Set([OWNER_EMAIL]);
+  const msg = "feat: test\n\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Peer <peer@example.invalid>\n";
+  // Mutate exported regex lastIndex externally
+  COAUTHOR_RE.lastIndex = 0;
+  const firstMatch = COAUTHOR_RE.exec(msg);
+  assert.ok(firstMatch !== null);
+  assert.ok(COAUTHOR_RE.lastIndex > 0);
+  const mutatedIndex = COAUTHOR_RE.lastIndex;
+
+  const [hasHuman, hasAi] = parseCoauthorTrailers(msg, owners);
+  assert.equal(hasHuman, true);
+  assert.equal(hasAi, true);
+  // Also must not rely on or clobber caller's lastIndex
+  assert.equal(COAUTHOR_RE.lastIndex, mutatedIndex);
+  COAUTHOR_RE.lastIndex = 0;
+});
+
+test("auditProjects emits structured INFO audit_started and audit_completed logs to stderr with zero stdout and no PII", async () => {
+  const tmp = makeTempDir("tf-auth-logs-");
+  const stderrChunks: string[] = [];
+  const origStderrWrite = process.stderr.write.bind(process.stderr);
+  try {
+    const home = path.join(tmp, "tf-home");
+    const ws = Workspace.open(home);
+    const registry = RouteRegistrySchema.parse({
+      state_dir_env: null,
+      owner: { author_emails: [OWNER_EMAIL] },
+      projects: [
+        {
+          project_id: "disabled-proj",
+          title: "Disabled",
+          context: "Disabled",
+          enabled: false,
+          sources: [{ source_id: "main", kind: "github_public", repository: "org/disabled" }],
+        },
+      ],
+    });
+    ws.save(registry);
+    const cfg = ws.resolveConfig();
+    const store = StateStore.open(cfg);
+
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+
+    await auditProjects(store, cfg.registry, { githubUserOverride: [null, null] });
+  } finally {
+    process.stderr.write = origStderrWrite;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const lines = stderrChunks
+    .join("")
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0)
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+  const started = lines.find(
+    (e) =>
+      e.module_name === "authorship" &&
+      e.log_level === "INFO" &&
+      typeof e.action === "string" &&
+      e.action.startsWith("audit_started"),
+  );
+  const completed = lines.find(
+    (e) =>
+      e.module_name === "authorship" &&
+      e.log_level === "INFO" &&
+      typeof e.action === "string" &&
+      e.action.startsWith("audit_completed"),
+  );
+  assert.ok(started, "Expected INFO audit_started structured log on stderr");
+  assert.ok(completed, "Expected INFO audit_completed structured log on stderr");
+  const rawStderr = stderrChunks.join("");
+  assert.equal(rawStderr.includes(OWNER_EMAIL), false);
 });
