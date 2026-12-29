@@ -216,7 +216,8 @@ export class StateStore {
         p === ".." ||
         p.includes("/") ||
         p.includes("\\") ||
-        p.includes(":")
+        p.includes(":") ||
+        p.includes("\0")
       ) {
         throw new TracefolioError("unsafe_state_path");
       }
@@ -248,13 +249,13 @@ export class StateStore {
 
   atomicJson(filePath: string, data: unknown): void {
     const parent = path.dirname(filePath);
-    fs.mkdirSync(parent, { recursive: true });
     const temp = path.join(
       parent,
       `${path.basename(filePath)}.tmp-${randomUUID().replace(/-/g, "")}`,
     );
     let fd: number | null = null;
     try {
+      fs.mkdirSync(parent, { recursive: true });
       fd = fs.openSync(
         temp,
         fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
@@ -288,8 +289,8 @@ export class StateStore {
   acquireLock(projectId: string): () => void {
     logicalId(projectId);
     const lockPath = this.safePath("locks", projectId);
-    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
     try {
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
       fs.mkdirSync(lockPath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {
@@ -299,14 +300,18 @@ export class StateStore {
           3,
         );
       }
-      throw err;
+      throw new TracefolioError("state_write_failed", "Operation could not be completed.", 4);
     }
     let released = false;
     return () => {
       if (!released) {
         released = true;
-        if (fs.existsSync(lockPath)) {
+        try {
           fs.rmdirSync(lockPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            // Best-effort lock release; never mask an inner exception.
+          }
         }
       }
     };
@@ -434,13 +439,13 @@ export class StateStore {
     delete full.evidence_id;
     delete full.content_digest;
 
-    const missingKeys = Object.keys(full).filter((k) => !(k in data));
+    const missingKeys = Object.keys(full).filter((k) => !Object.hasOwn(data, k));
     let expected: string;
     if (
       missingKeys.length > 0 &&
       missingKeys.every(
         (k) =>
-          k in LEGACY_EVIDENCE_OMITTABLE_DEFAULTS &&
+          Object.hasOwn(LEGACY_EVIDENCE_OMITTABLE_DEFAULTS, k) &&
           full[k] ===
             LEGACY_EVIDENCE_OMITTABLE_DEFAULTS[
               k as keyof typeof LEGACY_EVIDENCE_OMITTABLE_DEFAULTS
@@ -449,7 +454,7 @@ export class StateStore {
     ) {
       const presentOnly: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(full)) {
-        if (k in data) presentOnly[k] = v;
+        if (Object.hasOwn(data, k)) presentOnly[k] = v;
       }
       expected = digest(presentOnly);
     } else {
@@ -549,7 +554,7 @@ export class StateStore {
     const validatedWorks = works.map((w) => WorkRecordSchema.parse(w));
 
     const current = this.readState(projectId);
-    if (proposalDigest && proposalDigest in current.accepted_proposals) {
+    if (proposalDigest && Object.hasOwn(current.accepted_proposals, proposalDigest)) {
       return {
         status: "noop",
         generation_id: current.accepted_proposals[proposalDigest],

@@ -7,6 +7,7 @@ isolated synthetic ``tmp_path`` homes (never touching real ``~/.tracefolio``).
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -21,10 +22,11 @@ from tracefolio.contracts.common import Coverage, SourceCoverage
 from tracefolio.contracts.evidence import EvidenceRecord, SourceCursor
 from tracefolio.contracts.routes import ProjectRoute, RouteRegistry, SourceRoute
 from tracefolio.errors import TracefolioError
-from tracefolio.privacy import PrivacyPolicy, sanitize_text
+from tracefolio.privacy import PrivacyPolicy, _match, resolve_allowed_path, sanitize_text
+from tracefolio.private_config import reject_links
 from tracefolio.sources.base import canonical, digest, evidence
 from tracefolio.state import AnalysisLedger, SourceState, StateStore
-from tracefolio.workspace import Workspace
+from tracefolio.workspace import Workspace, _validate_absolute_dir
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TS_PKG_DIR = REPO_ROOT / "packages" / "tracefolio-mcp"
@@ -354,6 +356,10 @@ def test_a6_privacy_redaction_parity() -> None:
         r"win C:\Users\Alice\proj\main.py and unc \\corpfs\share\file.txt",
         "posix /etc/passwd and /var/log/app.log vs relative/path and ไทย/foo and a/b",
         "ips 10.1.2.3 192.168.0.1 172.16.5.4 172.31.255.254 public 172.32.0.1 8.8.8.8",
+        "รหัสghp_1234567890abcdef12345",
+        "ลิงก์https://example.com",
+        "อีเมลalice@example.com",
+        "ลิงก์/etc/passwd",
     ]
 
     expected = [
@@ -450,3 +456,133 @@ def test_b4_shared_mkdir_lock_bidirectional(tmp_path: Path) -> None:
     # Lock is cleanly released afterwards
     with py_store.lock("proj-gh"):
         pass
+
+
+def test_security_and_glob_parity(tmp_path: Path) -> None:
+    """Parity for fnmatch brackets, dangling links, rejectLinks, drive-relative, and logger."""
+    # 1. fnmatch bracket parity
+    glob_cases = [
+        ("]", "[]a]"),
+        ("a", "[]a]"),
+        ("b", "[]a]"),
+        ("x", "[!]]"),
+        ("]", "[!]]"),
+        ("a", "[z-a]"),
+    ]
+    py_globs = [_match(text, pat) for text, pat in glob_cases]
+
+    # 2. Dangling symlink/junction + un-normalized traversal
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside_missing = tmp_path / "outside-missing"
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir()
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    dangling = root / "dangling"
+    junc = root / "junc"
+
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(dangling), str(outside_missing)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc), str(real_dir)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.symlink(outside_missing, dangling)
+        os.symlink(real_dir, junc)
+
+    with pytest.raises(TracefolioError) as py_dangling_err:
+        resolve_allowed_path(root, "dangling/secret.txt")
+    assert py_dangling_err.value.code == "path_escape"
+
+    traversal = f"{junc}{os.sep}..{os.sep}sibling"
+    with pytest.raises(TracefolioError) as py_trav_err:
+        reject_links(Path(traversal))
+    assert py_trav_err.value.code == "unsafe_root"
+
+    py_drive_rel_code: str | None = None
+    if os.name == "nt":
+        with pytest.raises(TracefolioError) as py_dr_err:
+            _validate_absolute_dir("/foo/bar", allow_missing=True)
+        py_drive_rel_code = py_dr_err.value.code
+        assert py_drive_rel_code == "unsafe_root"
+
+    # Run TS side and compare
+    ts_out = _run_ts(
+        r"""
+        import fs from "node:fs";
+        import {
+          matchGlob,
+          resolveAllowedPath,
+          rejectLinks,
+          validateAbsoluteDir,
+          TracefolioError,
+          StateStore,
+          Workspace,
+        } from "./src/index.ts";
+        const input = JSON.parse(fs.readFileSync(0, "utf8"));
+        const captureCode = (fn) => {
+          try { fn(); return null; }
+          catch (err) { return err instanceof TracefolioError ? err.code : String(err); }
+        };
+        const ws = Workspace.open(input.home);
+        const store = StateStore.open(ws.resolveConfig());
+        const out = {
+          globs: input.globCases.map(([t, p]) => matchGlob(t, p)),
+          danglingCode: captureCode(() => resolveAllowedPath(input.root, "dangling/secret.txt")),
+          traversalCode: captureCode(() => rejectLinks(input.traversal)),
+          driveRelCode: input.isWin
+            ? captureCode(() => validateAbsoluteDir("/foo/bar", { allowMissing: true }))
+            : null,
+          nulSafePathCode: captureCode(() => store.safePath("projects", "a\0b")),
+        };
+        process.stdout.write(JSON.stringify(out));
+        """,
+        {
+            "globCases": glob_cases,
+            "root": str(root),
+            "traversal": traversal,
+            "isWin": os.name == "nt",
+            "home": str(tmp_path / "sec-home"),
+        },
+    )
+    assert ts_out["globs"] == py_globs
+    assert ts_out["danglingCode"] == "path_escape"
+    assert ts_out["traversalCode"] == "unsafe_root"
+    assert ts_out["driveRelCode"] == py_drive_rel_code
+    assert ts_out["nulSafePathCode"] == "unsafe_state_path"
+
+    # 3. Verify logger emits structured JSON strictly to stderr and ZERO bytes to stdout
+    proc = subprocess.run(
+        [
+            "node",
+            "--import",
+            "tsx",
+            "--input-type=module",
+            "-e",
+            (
+                'import { createLogger } from "./src/index.ts"; '
+                'createLogger("parity").warn("test_action", "some_code");'
+            ),
+        ],
+        cwd=str(TS_PKG_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert proc.stdout == ""
+    log_obj = json.loads(proc.stderr.strip())
+    assert log_obj["service_name"] == "tracefolio-mcp"
+    assert log_obj["log_level"] == "WARN"
+    assert log_obj["module_name"] == "parity"
+    assert log_obj["action"] == "test_action"
+    assert log_obj["error_code"] == "some_code"
