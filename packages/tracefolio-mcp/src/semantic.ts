@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { compareCodePoints } from "./canonical.js";
 import type { EvidenceRecord } from "./contracts/evidence.js";
 import { SemanticFileEntrySchema, type SemanticFileEntry } from "./contracts/packets.js";
@@ -5,27 +6,27 @@ import type { ProjectRoute } from "./contracts/routes.js";
 import { pathAllowed, sanitizeText, type PrivacyPolicy } from "./privacy.js";
 
 const GO_DECL =
-  /^\s*(?:package\s+([A-Za-z_]\w*)|type\s+([A-Za-z_]\w*)\s+(struct|interface)\b|func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\()/gm;
+  /^[ \t]*(?:package[ \t]+([A-Za-z_]\w*)|type[ \t]+([A-Za-z_]\w*)[ \t]+(struct|interface)\b|func[ \t]+(?:\([^)\r\n]+\)[ \t]*)?([A-Za-z_]\w*)[ \t]*\()/gm;
 
 const TS_DECL =
-  /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+function|function|class|interface|type|const)\s+([A-Za-z_$][\w$]*)/gm;
+  /^[ \t]*(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+function|function|class|interface|type|const)[ \t]+([A-Za-z_$][\w$]*)/gm;
 
 const JAVA_DECL =
-  /^\s*(?:package\s+([\w.]+);|(?:public|protected|private)?\s*(?:static\s+|final\s+|abstract\s+)*(class|interface|enum|record)\s+([A-Za-z_]\w*)|(?:public|protected)\s+(?:static\s+|final\s+)*[\w<>[\], ?]+\s+([A-Za-z_]\w*)\s*\()/gm;
+  /^[ \t]*(?:package[ \t]+([\w.]+);|(?:(?:public|protected|private)[ \t]+)?(?:(?:static|final|abstract)[ \t]+)*(class|interface|enum|record)[ \t]+([A-Za-z_]\w*)|(?:public|protected)[ \t]+[\w<>[\],?]+(?:[ \t]+[\w<>[\],?]+)*[ \t]+([A-Za-z_]\w*)[ \t]*\()/gm;
 
 const PROTO_DECL =
-  /^\s*(?:package\s+([\w.]+);|service\s+([A-Za-z_]\w*)|rpc\s+([A-Za-z_]\w*)\s*\(|message\s+([A-Za-z_]\w*))/gm;
+  /^[ \t]*(?:package[ \t]+([\w.]+);|service[ \t]+([A-Za-z_]\w*)|rpc[ \t]+([A-Za-z_]\w*)[ \t]*\(|message[ \t]+([A-Za-z_]\w*))/gm;
 
 const SQL_DECL =
   /\b(?:CREATE|ALTER)\s+(?:OR\s+REPLACE\s+)?(TABLE|VIEW|INDEX|TRIGGER|FUNCTION)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."]+)/gi;
 
 const YAML_DECL =
-  /^\s*(?:operationId:\s*([A-Za-z0-9_.-]+)|(\/[A-Za-z0-9_./{}-]+):\s*$)/gm;
+  /^[ \t]*(?:operationId:[ \t]*([A-Za-z0-9_.-]+)|(\/[A-Za-z0-9_./{}-]+):[ \t]*$)/gm;
 
-const MD_HEADING = /^\s*(#{1,3}\s+.+)$/gm;
+const MD_HEADING = /^[ \t]*(#{1,3}[ \t]+[^\r\n]+)$/gm;
 
 const PY_FALLBACK =
-  /^\s*(?:(class)\s+([A-Za-z_]\w*)|(?:async\s+)?(def)\s+([A-Za-z_]\w*)\s*\()/gm;
+  /^[ \t]*(?:(class)[ \t]+([A-Za-z_]\w*)|(?:async[ \t]+)?(def)[ \t]+([A-Za-z_]\w*)[ \t]*\()/gm;
 
 export function detectFileKind(filePath: string | null | undefined): string {
   if (!filePath) {
@@ -101,7 +102,13 @@ export function extractSemanticSymbols(
 ): [string, string[]] {
   const safePath = filePath ?? "";
   const safePayload = payload || "";
-  const cacheKey = `${safePath}\0${maxSymbols}\0${safePayload}`;
+  const cacheKey = createHash("sha256")
+    .update(safePath)
+    .update("\0")
+    .update(String(maxSymbols))
+    .update("\0")
+    .update(safePayload)
+    .digest("hex");
   const cached = symbolCache.get(cacheKey);
   if (cached) {
     return [cached[0], [...cached[1]]];
@@ -218,6 +225,40 @@ export function extractSemanticSymbols(
   return [kind, [...trimmed]];
 }
 
+function utf8CharLength(leadByte: number): number {
+  if (leadByte < 0x80) return 1;
+  if ((leadByte & 0xe0) === 0xc0) return 2;
+  if ((leadByte & 0xf0) === 0xe0) return 3;
+  if ((leadByte & 0xf8) === 0xf0) return 4;
+  return 1;
+}
+
+function decodeUtf8HeadTrimmed(buf: Buffer): string {
+  let end = buf.length;
+  if (end === 0) return "";
+  let leadIdx = end - 1;
+  while (leadIdx > 0 && (buf[leadIdx] & 0xc0) === 0x80) {
+    leadIdx -= 1;
+  }
+  const lead = buf[leadIdx];
+  if ((lead & 0xc0) === 0x80) {
+    return "";
+  }
+  const expected = utf8CharLength(lead);
+  if (end - leadIdx < expected) {
+    end = leadIdx;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function decodeUtf8TailTrimmed(buf: Buffer): string {
+  let start = 0;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString("utf8");
+}
+
 export function semanticOutlinePayload(
   filePath: string,
   text: string,
@@ -235,8 +276,8 @@ export function semanticOutlinePayload(
     return `${header}${text}`;
   }
   const half = Math.max(32, Math.floor(budget / 2));
-  const head = encoded.subarray(0, half).toString("utf8");
-  const tail = encoded.subarray(encoded.length - half).toString("utf8");
+  const head = decodeUtf8HeadTrimmed(encoded.subarray(0, half));
+  const tail = decodeUtf8TailTrimmed(encoded.subarray(encoded.length - half));
   return `${header}${head}\n...[truncated]...\n${tail}`;
 }
 

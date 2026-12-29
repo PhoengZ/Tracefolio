@@ -453,12 +453,20 @@ export async function extendPacket(
       throw new TracefolioError("unsupported_source");
     }
 
-    const result = await provider.readContext({
-      source_request: req,
-      revision,
-      path: request.path,
-      packet_id: packet.packet_id,
-    });
+    let result;
+    try {
+      result = await provider.readContext({
+        source_request: req,
+        revision,
+        path: request.path,
+        packet_id: packet.packet_id,
+      });
+    } catch (err) {
+      if (!(err instanceof TracefolioError)) {
+        logger.error("extend_packet_provider_error", "provider_failure");
+      }
+      throw err;
+    }
 
     const items = new Map<string, EvidenceRecord>(
       packet.evidence.map((e) => [e.evidence_id, e]),
