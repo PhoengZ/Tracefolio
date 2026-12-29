@@ -874,19 +874,13 @@ def test_read_context_and_security_guards_parity():
 
     ts_results = _run_ts_actions(actions)
 
-    # Exact parity on success payloads and error codes across all 7 cases
-    for idx, (py_r, ts_r) in enumerate(zip(py_results, ts_results, strict=True)):
-        assert ts_r["ok"] == py_r["ok"], f"Case {idx} ok mismatch: {ts_r} vs {py_r}"
-        if py_r["ok"]:
-            assert ts_r["value"] == py_r["value"], f"Case {idx} value mismatch"
-        else:
-            assert ts_r["code"] == py_r["code"], f"Case {idx} error code mismatch"
-
+    # Exact parity on success payloads, error codes, and exit codes across all 7 cases
+    assert ts_results == py_results
     assert py_results[0]["ok"] is True
     assert py_results[1]["ok"] is True
     assert py_results[2]["code"] == "context_out_of_scope"
     assert py_results[3]["code"] == "github_not_public"
-    assert ts_results[3]["exitCode"] == 3
+    assert ts_results[3]["exitCode"] == 2
     assert py_results[4]["ok"] is True
     assert py_results[5]["code"] == "github_repository_moved"
     assert py_results[6]["code"] == "invalid_repository"

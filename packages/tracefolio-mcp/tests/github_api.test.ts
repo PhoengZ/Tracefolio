@@ -14,6 +14,8 @@ import {
   GitHubApiProvider,
   GitHubHttpClient,
   GitHubPublicProvider,
+  MAX_COMMIT_FILE_PAGES,
+  MAX_PULL_CONTEXT_PAGES,
   MAX_RESPONSE_BYTES,
   listRepositories,
   type ApiResponse,
@@ -460,7 +462,7 @@ test("rate limit preserves pending commit and last checkpoint", async () => {
   assert.equal(second.cursor.head, SHA);
 });
 
-test("public repository becoming private raises github_not_public with exitCode 3", async () => {
+test("public repository becoming private raises github_not_public with exitCode 2", async () => {
   const api = new FakeGitHub();
   const provider = new GitHubPublicProvider(api);
   const first = await provider.collectSource(makeReq(), null);
@@ -468,7 +470,7 @@ test("public repository becoming private raises github_not_public with exitCode 
   await assert.rejects(
     () => provider.collectSource(makeReq(), first.cursor),
     (err: unknown) =>
-      err instanceof TracefolioError && err.code === "github_not_public" && err.exitCode === 3,
+      err instanceof TracefolioError && err.code === "github_not_public" && err.exitCode === 2,
   );
   assert.equal(first.cursor.head, SHA);
 });
@@ -596,6 +598,8 @@ test("GitHubHttpClient parses headers, sends bearer auth, and enforces URL/path 
     "/repos/example/demo\r\nX-Injected: 1",
     "/repos/example/demo with space",
     "/repos/example/demo/commits/..%2Fsecret",
+    "/repos/example/%25252e%25252e/secret",
+    "/repos/example/%252525252e%252525252e/secret",
     "/user/repos", // getJson requires /repos/ prefix
   ];
   for (const bad of badPaths) {
@@ -747,7 +751,7 @@ test("private repo requires explicit opt-in", async () => {
   await assert.rejects(
     () => new GitHubApiProvider(api).collectSource(publicReq, null),
     (err: unknown) =>
-      err instanceof TracefolioError && err.code === "github_not_public" && err.exitCode === 3,
+      err instanceof TracefolioError && err.code === "github_not_public" && err.exitCode === 2,
   );
 
   const privateReq = makeReq({
@@ -1439,4 +1443,269 @@ test("stdio cleanliness: zero stdout writes across success and error paths", asy
     process.stdout.write = origWrite;
   }
   assert.equal(stdoutWritten, "");
+});
+
+// ============================================================================
+// Auditor hardening tests (pagination bounds, percent smuggling, prototype keys,
+// defensive inputs, structured stderr logs)
+// ============================================================================
+
+test("pullContext terminates cleanly on endless rel=next and empty pages", async () => {
+  assert.equal(MAX_PULL_CONTEXT_PAGES, 10);
+
+  // Case 1: Endless non-empty PR pages with rel="next" hit MAX_PULL_CONTEXT_PAGES cap
+  const apiCap = new FakeGitHub();
+  let pullCalls = 0;
+  apiCap.customHandler = (reqPath, params, orig) => {
+    if (reqPath.endsWith("/pulls")) {
+      pullCalls += 1;
+      return apiResp(
+        [{ number: pullCalls, title: `PR ${pullCalls}`, body: "notes" }],
+        { link: '<https://api.github.com/next>; rel="next"' },
+      );
+    }
+    return orig(reqPath, params);
+  };
+  const capRes = await new GitHubApiProvider(apiCap).collectSource(makeReq(), null);
+  assert.equal(pullCalls, MAX_PULL_CONTEXT_PAGES);
+  assert.ok(capRes.warnings.includes("pull_request_context_unavailable"));
+  assert.equal(capRes.cursor.head, SHA);
+
+  // Case 2: Empty PR page with rel="next" stops immediately after 1 call
+  const apiEmpty = new FakeGitHub();
+  let emptyPullCalls = 0;
+  apiEmpty.customHandler = (reqPath, params, orig) => {
+    if (reqPath.endsWith("/pulls")) {
+      emptyPullCalls += 1;
+      return apiResp([], { link: '<https://api.github.com/next>; rel="next"' });
+    }
+    return orig(reqPath, params);
+  };
+  const emptyRes = await new GitHubApiProvider(apiEmpty).collectSource(makeReq(), null);
+  assert.equal(emptyPullCalls, 1);
+  assert.equal(emptyRes.warnings.includes("pull_request_context_unavailable"), false);
+  assert.equal(emptyRes.cursor.head, SHA);
+});
+
+test("commit file pagination caps at MAX_COMMIT_FILE_PAGES and breaks on empty page", async () => {
+  assert.equal(MAX_COMMIT_FILE_PAGES, 35);
+
+  // Case 1: Endless non-empty file pages with rel="next" throw github_file_cap
+  const apiEndless = new FakeGitHub();
+  let detailCalls = 0;
+  apiEndless.customHandler = (reqPath, params, orig) => {
+    if (reqPath.endsWith(`/commits/${SHA}`)) {
+      detailCalls += 1;
+      return apiResp(
+        {
+          sha: SHA,
+          commit: { message: "huge commit", author: { email: "author@example.invalid" } },
+          parents: [],
+          files: [
+            {
+              filename: `file_${detailCalls}.py`,
+              status: "added",
+              patch: "@@ -0,0 +1 @@\n+x = 1",
+            },
+          ],
+        },
+        { link: '<https://api.github.com/next>; rel="next"' },
+      );
+    }
+    return orig(reqPath, params);
+  };
+  const capRes = await new GitHubApiProvider(apiEndless).collectSource(makeReq(), null);
+  assert.equal(detailCalls, MAX_COMMIT_FILE_PAGES);
+  assert.equal(capRes.coverage.state, "partial");
+  assert.ok(capRes.coverage.sources[0].limitations.includes("github_file_cap"));
+
+  // Case 2: Empty file page on page 2 with rel="next" stops immediately cleanly
+  const apiEmpty = new FakeGitHub();
+  let emptyDetailCalls = 0;
+  apiEmpty.customHandler = (reqPath, params, orig) => {
+    if (reqPath.endsWith(`/commits/${SHA}`)) {
+      emptyDetailCalls += 1;
+      const files =
+        emptyDetailCalls === 1
+          ? [{ filename: "main.py", status: "added", patch: "@@ -0,0 +1 @@\n+x = 1" }]
+          : [];
+      return apiResp(
+        {
+          sha: SHA,
+          commit: { message: "bounded", author: { email: "author@example.invalid" } },
+          parents: [],
+          files,
+        },
+        { link: '<https://api.github.com/next>; rel="next"' },
+      );
+    }
+    return orig(reqPath, params);
+  };
+  const okRes = await new GitHubApiProvider(apiEmpty).collectSource(makeReq(), null);
+  assert.equal(emptyDetailCalls, 2);
+  assert.equal(okRes.coverage.state, "complete");
+  assert.equal(okRes.cursor.head, SHA);
+});
+
+test("assertSafePathSegment rejects percent-encoded segment injection in /compare and blobs", async () => {
+  const api = new FakeGitHub();
+  const provider = new GitHubApiProvider(api);
+
+  // %2f segment injection via cursor.head in checkUpdates (/compare/)
+  await assert.rejects(
+    () =>
+      provider.checkUpdates(
+        makeReq(),
+        SourceCursorSchema.parse({ head: "abc%2f..%2fsecret" }),
+      ),
+    (err: unknown) =>
+      err instanceof TracefolioError && err.code === "invalid_repository" && err.exitCode === 2,
+  );
+
+  // %2f injection via blob sha in readContext fallback
+  api.customHandler = (reqPath, params, orig) => {
+    if (reqPath.includes("/contents/")) {
+      return apiResp({ type: "file", encoding: "none", sha: "blob%2f..%2fsecret" });
+    }
+    return orig(reqPath, params);
+  };
+  await assert.rejects(
+    () =>
+      provider.readContext({
+        source_request: makeReq(),
+        revision: SHA,
+        path: "main.py",
+      }),
+    (err: unknown) =>
+      err instanceof TracefolioError &&
+      err.code === "github_content_unavailable" &&
+      err.exitCode === 3,
+  );
+});
+
+test("snapshot mode safely handles prototype-key file paths (__proto__, constructor, toString)", async () => {
+  const api = new FakeGitHub();
+  api.customHandler = (reqPath, params, orig) => {
+    if (reqPath.includes("/git/trees/")) {
+      return apiResp({
+        sha: SHA,
+        truncated: false,
+        tree: [
+          { path: "constructor", mode: "100644", type: "blob", sha: "blob-ctor" },
+          { path: "toString", mode: "100644", type: "blob", sha: "blob-tostr" },
+          { path: "__proto__", mode: "100644", type: "blob", sha: "blob-proto" },
+        ],
+      });
+    }
+    if (reqPath.endsWith("/git/blobs/blob-ctor")) {
+      return apiResp({ encoding: "base64", content: b64("ctor = 1\n") });
+    }
+    if (reqPath.endsWith("/git/blobs/blob-tostr")) {
+      return apiResp({ encoding: "base64", content: b64("tostr = 2\n") });
+    }
+    if (reqPath.endsWith("/git/blobs/blob-proto")) {
+      return apiResp({ encoding: "base64", content: b64("proto = 3\n") });
+    }
+    return orig(reqPath, params);
+  };
+
+  const snapReq = makeReq({
+    source: SourceRouteSchema.parse({
+      source_id: "code",
+      kind: "github_public",
+      collection_mode: "snapshot",
+      repository_env: "TRACEFOLIO_DEMO_REPO",
+      include_paths: ["**"],
+    }),
+  });
+  const res = await new GitHubApiProvider(api).collectSource(snapReq, null);
+  assert.equal(res.coverage.state, "complete");
+  assert.equal(Object.prototype.hasOwnProperty.call(res.cursor.inventory, "__proto__"), true);
+  assert.equal(res.cursor.inventory["__proto__"], "blob-proto");
+  assert.equal(res.cursor.inventory["constructor"], "blob-ctor");
+  assert.equal(res.cursor.inventory["toString"], "blob-tostr");
+  assert.deepEqual(
+    res.evidence.map((e) => e.source_relative_path).sort(),
+    ["__proto__", "constructor", "toString"],
+  );
+  // Ensure Object.prototype was never polluted
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+});
+
+test("defensive input validation: checkUpdates handles files: null and listRepositories handles perPage: NaN", async () => {
+  const api = new FakeGitHub();
+  api.customHandler = (reqPath, params, orig) => {
+    if (reqPath.includes("/compare/")) {
+      return apiResp({ status: "ahead", total_commits: 2, files: null });
+    }
+    return orig(reqPath, params);
+  };
+  const check = await new GitHubApiProvider(api).checkUpdates(
+    makeReq(),
+    SourceCursorSchema.parse({ head: OLDER }),
+  );
+  assert.equal(check.status, "changed");
+  assert.equal(check.truncated, true);
+  assert.equal(check.path_count, null);
+
+  let capturedUrl = "";
+  const nanFetch: FetchFn = async (input) => {
+    capturedUrl = String(input);
+    return new Response("[]", { status: 200 });
+  };
+  await listRepositories({ token: "gho_test", fetchFn: nanFetch, perPage: Number.NaN });
+  assert.ok(capturedUrl.includes("per_page=50"));
+
+  let transportParams: Record<string, string> = {};
+  await listRepositories({
+    transport: {
+      getJson(_p, params = {}) {
+        transportParams = params;
+        return apiResp([]);
+      },
+    },
+    perPage: Number.NaN,
+  });
+  assert.equal(transportParams.per_page, "50");
+});
+
+test("structured stderr logs emitted on degraded/fallback and completion boundaries without leaking secrets", async () => {
+  const stderrLines: string[] = [];
+  const origErrWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: unknown) => {
+    stderrLines.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+
+  try {
+    const api = new FakeGitHub();
+    const provider = new GitHubApiProvider(api);
+    await provider.collectSource(makeReq(), null);
+
+    const snapReq = makeReq({
+      source: SourceRouteSchema.parse({
+        source_id: "code",
+        kind: "github_public",
+        collection_mode: "snapshot",
+        repository_env: "TRACEFOLIO_DEMO_REPO",
+        include_paths: ["**/*.py"],
+      }),
+    });
+    await provider.collectSource(snapReq, null);
+
+    api.privateRepo = true;
+    await assert.rejects(() => provider.collectSource(makeReq(), null));
+  } finally {
+    process.stderr.write = origErrWrite;
+  }
+
+  const parsed = stderrLines
+    .flatMap((l) => l.split("\n"))
+    .filter((l) => l.trim().startsWith("{"))
+    .map((l) => JSON.parse(l) as { module_name: string; action: string; error_code: string | null })
+    .filter((e) => e.module_name === "github_api");
+  const actions = new Set(parsed.map((e) => e.action));
+  assert.ok(actions.has("github_collect_completed"));
+  assert.ok(actions.has("github_snapshot_completed"));
+  assert.ok(actions.has("github_repo_not_public"));
 });
