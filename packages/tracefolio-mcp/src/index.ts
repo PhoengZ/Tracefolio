@@ -7,3 +7,7 @@ export * from "./workspace.js";
 export * from "./sources/base.js";
 export * from "./state.js";
 export * from "./logger.js";
+export * from "./portfolio.js";
+export * from "./status.js";
+export * from "./png_layout.js";
+export * from "./resume.js";
