@@ -2,6 +2,16 @@ import fs from "node:fs";
 import { canonicalJson, TracefolioError } from "./canonical.js";
 import { addEvidence, amendWork } from "./editing.js";
 import { projectFingerprint, sourceFingerprint } from "./fingerprints.js";
+import {
+  authStatus,
+  completeMockDeviceFlow,
+  deleteToken,
+  getGithubToken,
+  getStoredScopes,
+  keyringService,
+  saveToken,
+} from "./github_oauth.js";
+import { runCrossOsAdapterContractTests } from "./keyring.js";
 import { checkResumeLayout } from "./png_layout.js";
 import { summarizePortfolio } from "./portfolio.js";
 import { sanitizeText, type PrivacyPolicy } from "./privacy.js";
@@ -146,6 +156,115 @@ async function main(): Promise<void> {
         release();
       }
       emit({ released: true });
+      return;
+    }
+
+    // =========================================================================
+    // Phase 2-3 OS Keyring & OAuth PoC Subcommands (K1-K7)
+    // =========================================================================
+    if (cmd === "keyring-set") {
+      const input = JSON.parse(readStdin()) as {
+        home_namespace: string;
+        token: string;
+        scopes: string[];
+      };
+      saveToken(input.token, input.scopes, { homeNamespace: input.home_namespace });
+      emit({
+        status: "saved",
+        service: keyringService(input.home_namespace),
+        scope_count: input.scopes.length,
+      });
+      return;
+    }
+
+    if (cmd === "keyring-get") {
+      const ns = getArg(args, "--namespace")!;
+      const { token, source } = getGithubToken({ homeNamespace: ns });
+      const scopes = getStoredScopes({ homeNamespace: ns });
+      // For PoC verification only, return sha256 digest of the token (NOT raw token in prod!)
+      // plus an opt-in --verify-sha256 check so raw tokens stay unprinted if desired.
+      const expectedSha = getArg(args, "--expected-sha256");
+      const tokenSha256 = token
+        ? (await import("node:crypto")).createHash("sha256").update(token, "utf8").digest("hex")
+        : null;
+      emit({
+        service: keyringService(ns),
+        found: token !== null,
+        source,
+        token_sha256: tokenSha256,
+        sha256_match: expectedSha ? tokenSha256 === expectedSha : null,
+        scopes,
+      });
+      return;
+    }
+
+    if (cmd === "keyring-delete") {
+      const ns = getArg(args, "--namespace")!;
+      const removed = deleteToken({ homeNamespace: ns });
+      emit({ service: keyringService(ns), removed });
+      return;
+    }
+
+    if (cmd === "auth-status") {
+      const ns = getArg(args, "--namespace")!;
+      const home = getArg(args, "--home");
+      const logout = args.includes("--logout");
+      emit(authStatus({ homeDir: home, homeNamespace: ns, logout }));
+      return;
+    }
+
+    if (cmd === "auth-mock-complete") {
+      const input = JSON.parse(readStdin()) as {
+        home_dir: string;
+        home_namespace: string;
+        access_token: string;
+        scopes: string[];
+        github_user_id: number;
+        github_login: string;
+        emails: string[];
+      };
+      emit(
+        completeMockDeviceFlow({
+          homeDir: input.home_dir,
+          homeNamespace: input.home_namespace,
+          accessToken: input.access_token,
+          scopes: input.scopes,
+          githubUserId: input.github_user_id,
+          githubLogin: input.github_login,
+          emails: input.emails,
+        })
+      );
+      return;
+    }
+
+    if (cmd === "keyring-fail-sim") {
+      const ns = getArg(args, "--namespace")!;
+      const failingBackend = {
+        getPassword: () => {
+          throw new TracefolioError("keyring_unavailable", "Simulated keyring failure.");
+        },
+        setPassword: () => {
+          throw new TracefolioError("keyring_unavailable", "Simulated keyring failure.");
+        },
+        deletePassword: () => false,
+      };
+      // Test both graceful read fallback (authStatus -> authenticated=false) and write error code
+      const st = authStatus({ homeNamespace: ns, keyring: failingBackend });
+      let writeErrorCode: string | null = null;
+      try {
+        saveToken("synthetic-unused", ["read:user"], {
+          homeNamespace: ns,
+          keyring: failingBackend,
+        });
+      } catch (e) {
+        if (e instanceof TracefolioError) writeErrorCode = e.code;
+      }
+      emit({ status_when_unavailable: st, write_error_code: writeErrorCode });
+      return;
+    }
+
+    if (cmd === "test-cross-os-adapters") {
+      emit(runCrossOsAdapterContractTests());
       return;
     }
 

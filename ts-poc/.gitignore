@@ -1,3 +1,4 @@
 node_modules/
 .poc-sandbox/
+.poc-keyring-sandbox/
 dist/
