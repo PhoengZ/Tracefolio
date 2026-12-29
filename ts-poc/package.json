@@ -1,0 +1,15 @@
+{
+  "name": "tracefolio-ts-poc",
+  "version": "0.0.1-poc",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/poc_cli.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/poc-cli.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}
