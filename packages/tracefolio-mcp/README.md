@@ -1,4 +1,4 @@
-# `@phoengz/tracefolio-mcp`
+# `@phaolap/tracefolio-mcp`
 
 Zero-backend, single-file bundled **Model Context Protocol (MCP)** server for [Tracefolio](https://github.com/PhoengZ/Tracefolio) — turning your GitHub repositories and local project folders into evidence-backed engineering portfolios and 1-page ATS resumes while keeping all data strictly on your machine.
 
@@ -14,14 +14,14 @@ Zero-backend, single-file bundled **Model Context Protocol (MCP)** server for [T
 
 ## Quick Usage (MCP Configuration)
 
-Add `@phoengz/tracefolio-mcp` to any MCP-compatible host (Antigravity, Claude Code, Cursor, etc.):
+Add `@phaolap/tracefolio-mcp` to any MCP-compatible host (Antigravity, Claude Code, Cursor, etc.):
 
 ```json
 {
   "mcpServers": {
     "tracefolio": {
       "command": "npx",
-      "args": ["-y", "@phoengz/tracefolio-mcp"]
+      "args": ["-y", "@phaolap/tracefolio-mcp"]
     }
   }
 }
