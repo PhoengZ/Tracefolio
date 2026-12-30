@@ -41,24 +41,31 @@ def test_cross_platform_manifests_present_and_consistent():
     claude_entries = {p.name for p in (ROOT / ".claude-plugin").iterdir()}
     assert claude_entries == {"plugin.json", "marketplace.json"}
 
-    # MCP configs across Agent Plugins 1.0, Antigravity, and Claude/Cursor target GitHub-backed uvx tracefolio-mcp
+    # MCP configs across Agent Plugins 1.0, Antigravity, and Claude/Cursor target npm-hosted npx @phaolap/tracefolio-mcp
     for mcp_path in (ROOT / "mcp.json", ROOT / "mcp_config.json", ROOT / ".mcp.json"):
         cfg = json.loads(mcp_path.read_text(encoding="utf-8"))
         server = cfg["mcpServers"]["tracefolio"]
-        assert server["command"] == "uvx"
-        assert server["args"] == [
-            "--from",
-            "git+https://github.com/PhoengZ/Tracefolio",
-            "tracefolio-mcp",
-        ]
+        assert server["command"] == "npx"
+        assert server["args"] == ["-y", "@phaolap/tracefolio-mcp"]
     agent_mcp = json.loads((ROOT / "mcp.json").read_text(encoding="utf-8"))
     assert agent_mcp["$schema"] == "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
     assert agent_mcp["mcpServers"]["tracefolio"]["type"] == "stdio"
 
-    # Root plugin.json complies with Open Agent Plugin schema metadata
+    # Root plugin.json and cross-platform manifests share the same version as packages/tracefolio-mcp/package.json
+    pkg_version = json.loads(
+        (ROOT / "packages" / "tracefolio-mcp" / "package.json").read_text(encoding="utf-8")
+    )["version"]
     root_manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     assert root_manifest["name"] == "tracefolio"
     assert root_manifest["$schema"].startswith("https://")
+    assert root_manifest["version"] == pkg_version
+    for rel in (".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"):
+        manifest = json.loads((ROOT / rel).read_text(encoding="utf-8"))
+        assert manifest["version"] == pkg_version
+    marketplace = json.loads(
+        (ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8")
+    )
+    assert marketplace["plugins"][0]["version"] == pkg_version
 
 
 def test_skills_frontmatter_progressive_disclosure_and_references():

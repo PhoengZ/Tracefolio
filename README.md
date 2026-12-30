@@ -2,7 +2,7 @@
 
 A **cross-platform, Markdown-first AI Agent Plugin & MCP Server** that turns your GitHub repositories and local project directories into evidence-backed engineering portfolios and 1-page ATS resumes.
 
-Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and any **MCP-compatible host** via `uvx --from git+https://github.com/PhoengZ/Tracefolio tracefolio-mcp`.
+Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and any **MCP-compatible host** via `npx -y @phaolap/tracefolio-mcp` (zero Python/`uv` setup required for all 14 core tools).
 
 ## Key Features
 
@@ -15,21 +15,8 @@ Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and an
 ## Quick Install
 
 ### Prerequisites
-- Python 3.12+ and Git
-- [`uv`](https://docs.astral.sh/uv/) (required on your `PATH` so AI hosts can launch `tracefolio-mcp` via `uvx` automatically):
-  - **Windows (PowerShell):**
-    ```powershell
-    winget install astral-sh.uv
-    # or:
-    powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-    ```
-  - **macOS / Linux:**
-    ```bash
-    brew install uv
-    # or:
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    ```
-  *(Restart your terminal or AI host after installing `uv` so `uvx` is available on `PATH`.)*
+- **Node.js 22+** (ships with `npx`, used automatically by AI hosts to run the zero-dependency `@phaolap/tracefolio-mcp` bundle) and **Git**
+- *(Optional — only needed if you want PDF resume rendering via `resume_render(action="render")`)*: [`rendercv[full]`](https://docs.rendercv.com/) installed on your `PATH` (all other 13 core tools plus `get_profile`, `save_profile`, and pure-Node `check_layout` require zero Python).
 
 ### 1. Install the Plugin
 
@@ -43,23 +30,23 @@ Works out of the box across **Claude Code**, **Antigravity**, **Cursor**, and an
   agy plugin install https://github.com/PhoengZ/Tracefolio
   ```
 - **Cursor / Generic MCP Hosts:**
-  Clone this repository or add the MCP server to your host's MCP config:
+  Add the MCP server directly to your host's MCP config (no clone or manual dependency install required):
   ```json
   {
     "mcpServers": {
       "tracefolio": {
-        "command": "uvx",
-        "args": ["--from", "git+https://github.com/PhoengZ/Tracefolio", "tracefolio-mcp"]
+        "command": "npx",
+        "args": ["-y", "@phaolap/tracefolio-mcp"]
       }
     }
   }
   ```
-  *(For local development without pushing to GitHub, replace the `--from` URL with your local checkout path.)*
 - **Local Development / Optional RenderCV Resume Toolchain:**
   ```text
-  python -m pip install -e ".[dev]"
+  cd packages/tracefolio-mcp
+  npm ci && npm run build
   # Optional 1-page PDF resume rendering via RenderCV:
-  python -m pip install -e ".[dev,resume]"
+  pip install "rendercv[full]"
   ```
 
 ### 2. Connect GitHub via OAuth (Zero Setup Required)

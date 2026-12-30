@@ -3,8 +3,8 @@
   "mcpServers": {
     "tracefolio": {
       "type": "stdio",
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/PhoengZ/Tracefolio", "tracefolio-mcp"]
+      "command": "npx",
+      "args": ["-y", "@phaolap/tracefolio-mcp"]
     }
   }
 }
