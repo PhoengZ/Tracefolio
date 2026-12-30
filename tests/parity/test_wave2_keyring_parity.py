@@ -171,8 +171,9 @@ def test_k2_k3_k4_k5_real_os_keyring_bidirectional_parity(monkeypatch: pytest.Mo
         assert py_token not in json.dumps(ts_read_k2["status"])
 
         if sys.platform == "darwin":
-            # ADR §6.1: macOS Keychain per-binary ACL either succeeds or fails fast (~4s) cleanly.
-            assert elapsed_k2 < 12.0
+            # ADR §6.1: macOS Keychain per-binary ACL either succeeds or fails fast (~4s per lookup) cleanly.
+            # This snippet performs up to 3 uncached Keychain lookups (token, scopes, authStatus) plus Node startup.
+            assert elapsed_k2 < 20.0
             if ts_read_k2["source"] == "keyring":
                 assert ts_read_k2["token"] == py_token
                 assert ts_read_k2["scopes"] == py_scopes
