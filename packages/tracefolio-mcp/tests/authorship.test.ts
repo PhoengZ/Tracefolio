@@ -52,7 +52,7 @@ const OWNER_GH_ID = 424242;
 const PEER_GH_ID = 999999;
 
 function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
 }
 
 function runGit(

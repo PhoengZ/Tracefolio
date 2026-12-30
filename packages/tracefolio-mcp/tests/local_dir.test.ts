@@ -23,7 +23,7 @@ import {
 } from "../src/sources/local_directory.js";
 
 function withTempDir<T>(fn: (dir: string) => Promise<T> | T): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tracefolio-localdir-"));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "tracefolio-localdir-"));
   return Promise.resolve()
     .then(() => fn(dir))
     .finally(() => {
@@ -675,7 +675,7 @@ test("readContext returns pinned context evidence and rejects out-of-scope or ch
     );
 
     // Path traversal / symlink escape via junction
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "tracefolio-outside-"));
+    const outside = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "tracefolio-outside-"));
     try {
       fs.writeFileSync(path.join(outside, "secret.py"), "secret = 1\n", "utf8");
       fs.symlinkSync(

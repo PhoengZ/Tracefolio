@@ -29,7 +29,7 @@ import {
 } from "../src/portfolio.js";
 
 function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
 }
 
 function setupWorkspace(
