@@ -67,6 +67,7 @@ import {
   type GitHubTransport,
 } from "./sources/github_api.js";
 import { StateStore } from "./state.js";
+import packageJson from "../package.json" with { type: "json" };
 import { inspectProject } from "./status.js";
 import { Workspace } from "./workspace.js";
 import {
@@ -79,7 +80,7 @@ import {
 } from "./workspace_ops.js";
 
 const SERVER_NAME = "tracefolio";
-const SERVER_VERSION = "0.3.0-alpha.0";
+const SERVER_VERSION = packageJson.version;
 const SERVER_INSTRUCTIONS =
   "Tracefolio collects evidence from GitHub (public-first, private opt-in) and local " +
   "directories into ~/.tracefolio/, supports Round 2+ user evidence/work editing, " +

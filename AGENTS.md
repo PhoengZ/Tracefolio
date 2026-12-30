@@ -1,6 +1,6 @@
 # Tracefolio repository instructions
 
-Tracefolio is a cross-platform AI agent plugin (Markdown-first `skills/`, `commands/`, `rules/AGENTS.md`, and cross-platform plugin manifests) backed by a thin Python MCP server (`tracefolio-mcp` in [src/tracefolio/mcp_server.py](src/tracefolio/mcp_server.py)).
+Tracefolio is a cross-platform AI agent plugin (Markdown-first `skills/`, `commands/`, `rules/AGENTS.md`, and cross-platform plugin manifests) backed by a zero-dependency single-file TypeScript/Node.js MCP server (`@phaolap/tracefolio-mcp` in [packages/tracefolio-mcp/src/mcp_server.ts](packages/tracefolio-mcp/src/mcp_server.ts)) alongside the legacy Python reference oracle ([src/tracefolio/mcp_server.py](src/tracefolio/mcp_server.py)).
 
 ## Plugin & MCP usage rules
 - Follow [rules/AGENTS.md](rules/AGENTS.md) and the modular skills under [skills/](skills/) (`portfolio-onboarding`, `evidence-analysis`, `authorship-audit`, `resume-builder`).
@@ -13,7 +13,7 @@ Tracefolio is a cross-platform AI agent plugin (Markdown-first `skills/`, `comma
 - Treat recognized AI-assistant `Co-authored-by` trailers as tool usage, not human collaboration, and omit AI-use labels from resume drafts by default.
 
 ## Development rules
-- Use Python 3.12+ and keep `src/tracefolio/mcp_server.py` strictly `stdio`-clean (zero `print()` to `stdout`; diagnostic logs go to `stderr` only).
-- Run `python -m ruff check .`, `python -m pytest -q`, and `git diff --check` before finalizing changes.
+- Use Node.js 22+ for `packages/tracefolio-mcp` and keep `packages/tracefolio-mcp/src/mcp_server.ts` strictly `stdio`-clean (zero `console.*` or `process.stdout` writes; structured JSON logs go to `stderr` only) with zero runtime dependencies and zero native `.node` addons.
+- Run `npm run typecheck`, `npm test`, and `npm run build` in `packages/tracefolio-mcp`, plus `python -m ruff check .`, `python -m pytest -q`, and `git diff --check` before finalizing changes.
 - Use synthetic fixtures and mocked HTTP/Keyring transports in tests and CI; never include real personal paths, tokens, or private repository locators in tracked files.
 - Do not push any repository unless explicitly instructed by the user.
