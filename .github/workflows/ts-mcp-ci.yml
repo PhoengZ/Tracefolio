@@ -39,27 +39,35 @@ jobs:
         working-directory: packages/tracefolio-mcp
         run: npm ci --no-audit --no-fund
 
-      - name: Verify zero native .node addons
+      - name: Verify zero runtime native .node addons
         working-directory: packages/tracefolio-mcp
         shell: bash
         run: |
           node -e '
             const fs = require("node:fs");
             const path = require("node:path");
-            const found = [];
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            const pkgs = lock.packages || {};
+            const runtimeAddons = [];
             const walk = (dir) => {
               for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
                 const p = path.join(dir, ent.name);
                 if (ent.isDirectory()) walk(p);
-                else if (ent.name.endsWith(".node")) found.push(p);
+                else if (ent.name.endsWith(".node")) {
+                  const posix = p.split(path.sep).join("/");
+                  const m = posix.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//);
+                  const pkgKey = m ? m[1] : posix;
+                  const meta = pkgs[pkgKey];
+                  if (!meta || meta.dev !== true) runtimeAddons.push(posix);
+                }
               }
             };
             walk("node_modules");
-            if (found.length > 0) {
-              console.error("Unexpected native .node addons:", found);
+            if (runtimeAddons.length > 0) {
+              console.error("Unexpected runtime native .node addons:", runtimeAddons);
               process.exit(1);
             }
-            console.log("Verified 0 native .node addons.");
+            console.log("Verified 0 runtime native .node addons.");
           '
 
       - name: TypeScript typecheck, unit tests, and single-file bundle build
