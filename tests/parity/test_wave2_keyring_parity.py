@@ -77,9 +77,7 @@ def _has_real_keyring() -> bool:
 
 
 def _cleanup_namespace(home_namespace: str) -> None:
-    """Best-effort guaranteed cleanup from both Python and TS."""
-    with contextlib.suppress(Exception):
-        _delete_token(home_namespace=home_namespace)
+    """Best-effort guaranteed cleanup (TS first; skip Python delete on macOS per ADR §6.1)."""
     with contextlib.suppress(Exception):
         _run_ts(
             """
@@ -92,6 +90,12 @@ def _cleanup_namespace(home_namespace: str) -> None:
             {"homeNamespace": home_namespace},
             timeout=20,
         )
+    # On macOS (darwin), Python's _delete_token() calls kr.get_password() with no timeout
+    # and deadlocks on /usr/bin/security-owned Keychain items; TS deleteToken uses
+    # `/usr/bin/security delete-generic-password` without a pre-read and removes both.
+    if sys.platform != "darwin":
+        with contextlib.suppress(Exception):
+            _delete_token(home_namespace=home_namespace)
 
 
 # =============================================================================

@@ -25,3 +25,6 @@ export * from "./semantic.js";
 export * from "./investigation.js";
 export * from "./proposals.js";
 export * from "./authorship.js";
+export * from "./collection.js";
+export * from "./hybrid_router.js";
+export * from "./mcp_server.js";
