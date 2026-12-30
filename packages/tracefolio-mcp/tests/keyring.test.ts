@@ -242,14 +242,17 @@ test("MacOSKeyringBackend uses /usr/bin/security -i via stdin with single quotes
       return { status: 0, stdout: `${secretToken}\n`, stderr: "" };
     }
     if (input.includes("add-generic-password")) {
-      // Simulate benign "not found" from delete-before-add when item didn't exist yet
-      return {
-        status: 0,
-        stdout: "",
-        stderr: "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n",
-      };
+      return { status: 0, stdout: "", stderr: "" };
     }
     if (input.includes("delete-generic-password")) {
+      if (calls.length === 1) {
+        // Simulate real macOS exit 44 when deleting a not-yet-existing item before fresh add
+        return {
+          status: 44,
+          stdout: "",
+          stderr: "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n",
+        };
+      }
       return { status: 0, stdout: "", stderr: "password has been deleted.\n" };
     }
     return { status: 1, stdout: "", stderr: "unexpected" };
@@ -257,50 +260,53 @@ test("MacOSKeyringBackend uses /usr/bin/security -i via stdin with single quotes
 
   const kr = new MacOSKeyringBackend({ runner });
 
-  // setPassword: delete-before-add + single-quoted args + -T '/usr/bin/security' + 4000ms timeout
+  // setPassword: delete-before-add (2 separate `security -i` calls) + single-quoted args + -T '/usr/bin/security' + 4000ms timeout
   kr.setPassword("tracefolio-test-mac", "token_scopes", scopesJson);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   assert.equal(calls[0].command, "/usr/bin/security");
   assert.deepEqual(calls[0].args, ["-i"]);
   assert.equal(calls[0].options.shell, false);
   assert.equal(calls[0].options.timeoutMs, 4000);
+  assert.equal(calls[1].command, "/usr/bin/security");
+  assert.deepEqual(calls[1].args, ["-i"]);
+  assert.equal(calls[1].options.shell, false);
+  assert.equal(calls[1].options.timeoutMs, 4000);
   // Zero secrets in argv
-  assert.equal(calls[0].args.join(" ").includes(scopesJson), false);
+  assert.equal(calls[1].args.join(" ").includes(scopesJson), false);
 
-  const lines = (calls[0].options.input ?? "").trim().split("\n");
-  assert.equal(lines.length, 2);
   assert.equal(
-    lines[0],
+    (calls[0].options.input ?? "").trim(),
     "delete-generic-password -s 'tracefolio-test-mac' -a 'token_scopes'",
   );
+  const addLine = (calls[1].options.input ?? "").trim();
   assert.equal(
-    lines[1],
+    addLine,
     `add-generic-password -s 'tracefolio-test-mac' -a 'token_scopes' -w '${scopesJson}' -T '/usr/bin/security'`,
   );
   // Must NOT use -U (triggers ACL prompts on macOS)
-  assert.equal(lines[1].includes(" -U"), false);
+  assert.equal(addLine.includes(" -U"), false);
 
   // getPassword
   assert.equal(kr.getPassword("tracefolio-test-mac", "access_token"), secretToken);
-  assert.equal(calls[1].options.timeoutMs, 4000);
+  assert.equal(calls[2].options.timeoutMs, 4000);
   assert.equal(
-    (calls[1].options.input ?? "").trim(),
+    (calls[2].options.input ?? "").trim(),
     "find-generic-password -s 'tracefolio-test-mac' -a 'access_token' -w",
   );
 
   // deletePassword (no pre-read!)
   assert.equal(kr.deletePassword("tracefolio-test-mac", "access_token"), true);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.equal(
-    (calls[2].options.input ?? "").trim(),
+    (calls[3].options.input ?? "").trim(),
     "delete-generic-password -s 'tracefolio-test-mac' -a 'access_token'",
   );
 
   // Single quotes inside password are safely escaped
   kr.setPassword("tracefolio-test-mac", "access_token", "tok'with'quotes");
-  const quotedLines = (calls[3].options.input ?? "").trim().split("\n");
+  assert.equal(calls.length, 6);
   assert.equal(
-    quotedLines[1],
+    (calls[5].options.input ?? "").trim(),
     "add-generic-password -s 'tracefolio-test-mac' -a 'access_token' -w 'tok'\\''with'\\''quotes' -T '/usr/bin/security'",
   );
 });
