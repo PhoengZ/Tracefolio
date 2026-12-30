@@ -2,13 +2,19 @@
   "name": "tracefolio-mcp",
   "version": "0.3.0-alpha.0",
   "type": "module",
+  "bin": {
+    "tracefolio-mcp": "./dist/tracefolio-mcp.mjs"
+  },
+  "files": [
+    "dist/tracefolio-mcp.mjs"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test --import tsx tests/*.test.ts",
-    "build": "esbuild src/index.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/kernel.mjs"
+    "build": "node esbuild.config.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.0",
