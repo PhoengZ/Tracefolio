@@ -433,16 +433,16 @@ export class MacOSKeyringBackend implements KeyringBackend {
     const s = quoteSecurityArg(service);
     const u = quoteSecurityArg(username);
     const p = quoteSecurityArg(password);
-    const script = [
-      `delete-generic-password -s ${s} -a ${u}`,
-      `add-generic-password -s ${s} -a ${u} -w ${p} -T '/usr/bin/security'`,
-      "",
-    ].join("\n");
-    const res = this.runInteractive(script, "set");
+    // Run delete-before-add as two separate `security -i` calls: when the item
+    // does not exist yet, `delete-generic-password` returns exit 44, which in a
+    // single interactive script causes `security -i` to exit non-zero.
+    this.deletePassword(service, username);
+    const addCmd = `add-generic-password -s ${s} -a ${u} -w ${p} -T '/usr/bin/security'\n`;
+    const res = this.runInteractive(addCmd, "set");
     const unexpectedStderr = res.stderr
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !MACOS_BENIGN_DELETE_RE.test(line));
+      .filter((line) => line.length > 0);
     if (res.status !== 0 || unexpectedStderr.length > 0) {
       logger.debug("macos_keyring_set_error", "security_error");
       throw new TracefolioError(
