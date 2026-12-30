@@ -87,6 +87,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export MSYS_NO_PATHCONV=1
           TMP_DIR=$(node -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path");process.stdout.write(fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),"tf-pack-")).replace(/\\/g,"/"))')
           TGZ_PATH=""
           cleanup() {
@@ -118,10 +119,9 @@ jobs:
             }
             process.stdout.write(packed.filename);
           ')
-          CWD_NATIVE=$(node -e 'process.stdout.write(process.cwd().replace(/\\/g,"/"))')
-          TGZ_PATH="${CWD_NATIVE}/${TGZ_NAME}"
-
-          npm install --prefix "${TMP_DIR}" --no-save --ignore-scripts --no-audit --no-fund "${TGZ_PATH}"
+          TGZ_PATH="${TGZ_NAME}"
+          cp "${TGZ_NAME}" "${TMP_DIR}/${TGZ_NAME}"
+          (cd "${TMP_DIR}" && npm install --no-save --ignore-scripts --no-audit --no-fund "./${TGZ_NAME}")
           INSTALLED_BIN="${TMP_DIR}/node_modules/@phaolap/tracefolio-mcp/dist/tracefolio-mcp.mjs"
           INSTALLED_BIN="${INSTALLED_BIN}" TGZ_PATH="${TGZ_PATH}" node -e '
             const fs = require("node:fs");
