@@ -788,3 +788,253 @@ test("handles mode switch from commits cursor to snapshot, non-default ref, and 
   assert.equal(refRes.cursor.head, branchHead);
   assert.ok(refRes.evidence.some((e) => e.source_relative_path === "branch.py"));
 });
+
+test("rejects symlink or NTFS junction repository root before invoking git", async (t) => {
+  const repo = createRepo(t);
+  const head = testGit(repo, ["rev-parse", "HEAD"]);
+  const linkPath = path.join(path.dirname(repo), "repo_link");
+  fs.symlinkSync(repo, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+  let gitCalls = 0;
+  const provider = new LocalGitProvider((req, args, opts) => {
+    gitCalls += 1;
+    return runLocalGit(req, args, opts);
+  });
+
+  const stderrLines: string[] = [];
+  const origStderr = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    stderrLines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as typeof process.stderr.write;
+  t.after(() => {
+    process.stderr.write = origStderr;
+  });
+
+  for (const candidate of [linkPath, `${linkPath}${path.sep}`]) {
+    const req = makeRequest(candidate);
+    await assert.rejects(
+      async () => provider.collectSource(req, null),
+      (err: unknown) =>
+        err instanceof TracefolioError && err.code === "unsafe_root" && err.exitCode === 2,
+    );
+    await assert.rejects(
+      async () => provider.checkUpdates(req, SourceCursorSchema.parse({})),
+      (err: unknown) =>
+        err instanceof TracefolioError && err.code === "unsafe_root" && err.exitCode === 2,
+    );
+    await assert.rejects(
+      async () => provider.scanPaths(req),
+      (err: unknown) =>
+        err instanceof TracefolioError && err.code === "unsafe_root" && err.exitCode === 2,
+    );
+    await assert.rejects(
+      async () =>
+        provider.readContext({
+          source_request: req,
+          revision: head,
+          path: "main.py",
+        }),
+      (err: unknown) =>
+        err instanceof TracefolioError && err.code === "unsafe_root" && err.exitCode === 2,
+    );
+  }
+
+  assert.equal(gitCalls, 0);
+  const parsedLogs = stderrLines
+    .join("")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.ok(
+    parsedLogs.some(
+      (entry) =>
+        entry.module_name === "local_git" &&
+        entry.log_level === "WARN" &&
+        entry.action === "symlink_locator_rejected" &&
+        entry.error_code === "unsafe_root",
+    ),
+  );
+});
+
+test("checkUpdates rejects malformed or unsafe integer rev-list --count output", async (t) => {
+  const repo = createRepo(t);
+  const head1 = "1".repeat(40);
+  const head2 = "2".repeat(40);
+  const req = makeRequest(repo);
+
+  for (const badStdout of ["not-a-number\n", "\n", "-3\n", "99999999999999999999999\n", "12abc\n"]) {
+    const stubProvider = new LocalGitProvider((_r, args) => {
+      if (args[0] === "rev-parse" && args[1] === "--show-toplevel") {
+        return Buffer.from(`${repo}\n`, "utf8");
+      }
+      if (args[0] === "rev-parse" && args[1] === "--verify") {
+        return Buffer.from(`${head2}\n`, "utf8");
+      }
+      if (args[0] === "merge-base") {
+        return Buffer.from("", "utf8");
+      }
+      if (args[0] === "rev-list" && args[1] === "--count") {
+        return Buffer.from(badStdout, "utf8");
+      }
+      return Buffer.from("", "utf8");
+    });
+
+    await assert.rejects(
+      async () => stubProvider.checkUpdates(req, SourceCursorSchema.parse({ head: head1 })),
+      (err: unknown) =>
+        err instanceof TracefolioError && err.code === "git_read_failed" && err.exitCode === 4,
+    );
+  }
+});
+
+test("handles prototype-named git paths (__proto__, toString, constructor) safely without shadowing", async (t) => {
+  const repo = createRepo(t);
+  const base = testGit(repo, ["rev-parse", "HEAD"]);
+  commitFile(repo, "proto_v1 = 1\n", "add __proto__", "__proto__");
+  commitFile(repo, "to_string_v1 = 1\n", "add toString", "toString");
+  commitFile(repo, "ctor_v1 = 1\n", "add constructor", "constructor");
+
+  const provider = new LocalGitProvider();
+  const snapReq = makeRequest(repo, {
+    collectionMode: "snapshot",
+    includePaths: ["**"],
+  });
+
+  // scanPaths and checkUpdates include all three untrusted filenames
+  const scanned = await provider.scanPaths(snapReq);
+  assert.deepEqual(scanned, ["__proto__", "constructor", "main.py", "toString"]);
+
+  const updates = await provider.checkUpdates(snapReq, SourceCursorSchema.parse({ head: base }));
+  assert.equal(updates.status, "changed");
+  assert.deepEqual(updates.paths, ["__proto__", "constructor", "toString"]);
+
+  // Initial snapshot captures all three files
+  const first = await provider.collectSource(snapReq, null);
+  assert.equal(first.coverage.state, "complete");
+  assert.deepEqual(
+    first.evidence.map((e) => e.source_relative_path).sort(),
+    ["__proto__", "constructor", "main.py", "toString"],
+  );
+  assert.equal(Object.hasOwn(first.cursor.inventory, "__proto__"), true);
+  assert.equal(Object.hasOwn(first.cursor.inventory, "toString"), true);
+  assert.equal(Object.hasOwn(first.cursor.inventory, "constructor"), true);
+
+  // Incremental update: modify toString, delete constructor -> detects both cleanly
+  commitFile(repo, "to_string_v2 = 2\n", "update toString", "toString");
+  testGit(repo, ["rm", "-q", "constructor"]);
+  testGit(repo, ["commit", "-qm", "drop constructor"]);
+
+  const delta = await provider.collectSource(snapReq, first.cursor);
+  assert.equal(delta.coverage.state, "complete");
+  const byPath = new Map(delta.evidence.map((e) => [e.source_relative_path, e.payload]));
+  assert.ok(byPath.get("toString")?.includes("to_string_v2 = 2"));
+  assert.ok(byPath.get("constructor")?.includes("File deleted from source snapshot."));
+  assert.equal(Object.hasOwn(delta.cursor.inventory, "__proto__"), true);
+  assert.equal(Object.hasOwn(delta.cursor.inventory, "constructor"), false);
+});
+
+test("emits zero-PII structured WARN/INFO logs to stderr at operational boundaries with zero stdout", async (t) => {
+  const repo = createRepo(t);
+  const sub = path.join(repo, "nested");
+  fs.mkdirSync(sub, { recursive: true });
+
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+  const origStdout = process.stdout.write.bind(process.stdout);
+  const origStderr = process.stderr.write.bind(process.stderr);
+  process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+    stdoutChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as typeof process.stderr.write;
+  t.after(() => {
+    process.stdout.write = origStdout;
+    process.stderr.write = origStderr;
+  });
+
+  const provider = new LocalGitProvider();
+  const req = makeRequest(repo);
+
+  // Normal commits collect + fast-path -> INFO collect_source_completed
+  const first = await provider.collectSource(req, null);
+  await provider.collectSource(req, first.cursor);
+
+  // Symlink blob -> WARN symlink_blob_rejected
+  const symHead = commitSymlinkBlob(repo, "sym.py", "/etc/passwd", "add symlink");
+  await assert.rejects(
+    async () =>
+      provider.readContext({
+        source_request: req,
+        revision: symHead,
+        path: "sym.py",
+      }),
+    (err: unknown) => err instanceof TracefolioError && err.code === "symlink_not_followed",
+  );
+
+  // Non-root subdir -> WARN git_root_mismatch
+  await assert.rejects(
+    async () => provider.collectSource(makeRequest(sub), null),
+    (err: unknown) => err instanceof TracefolioError && err.code === "git_root_required",
+  );
+
+  // Orphan rewrite -> WARN history_reconciled
+  testGit(repo, ["checkout", "--orphan", "rebuilt_log_test"]);
+  commitFile(repo, "rebuilt = 1\n", "orphan", "main.py");
+  await provider.collectSource(req, first.cursor);
+
+  assert.equal(stdoutChunks.join(""), "");
+  const rawStderr = stderrChunks.join("");
+  assert.ok(!rawStderr.includes("synthetic@example.invalid"), "email leaked in stderr logs");
+  assert.ok(!rawStderr.includes(repo), "raw repo path leaked in stderr logs");
+
+  const entries = rawStderr
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+  assert.ok(
+    entries.some(
+      (e) =>
+        e.log_level === "INFO" &&
+        typeof e.action === "string" &&
+        e.action.startsWith("collect_source_completed:mode=commits,fast_path=false,records="),
+    ),
+  );
+  assert.ok(
+    entries.some(
+      (e) =>
+        e.log_level === "INFO" &&
+        e.action === "collect_source_completed:mode=commits,fast_path=true,records=0,pending=0",
+    ),
+  );
+  assert.ok(
+    entries.some(
+      (e) =>
+        e.log_level === "WARN" &&
+        e.action === "symlink_blob_rejected" &&
+        e.error_code === "symlink_not_followed",
+    ),
+  );
+  assert.ok(
+    entries.some(
+      (e) =>
+        e.log_level === "WARN" &&
+        e.action === "git_root_mismatch" &&
+        e.error_code === "git_root_required",
+    ),
+  );
+  assert.ok(
+    entries.some(
+      (e) =>
+        e.log_level === "WARN" &&
+        e.action === "history_reconciled" &&
+        e.error_code === null,
+    ),
+  );
+});

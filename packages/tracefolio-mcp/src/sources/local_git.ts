@@ -12,6 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import {
   assertSafeGitRevision,
@@ -112,12 +113,50 @@ export function runLocalGit(
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (err) {
-    const execErr = err as { status?: number | null; signal?: string | null };
+    const execErr = err as { status?: number | null; signal?: string | null; code?: string };
     if (optional && typeof execErr.status === "number" && execErr.status !== 0 && !execErr.signal) {
       return null;
     }
-    logger.warn("git_exec_failed", "git_read_failed");
+    if (execErr.code === "ETIMEDOUT" || Boolean(execErr.signal)) {
+      logger.warn("git_exec_timeout", "git_read_failed");
+    } else {
+      logger.warn("git_exec_failed", "git_read_failed");
+    }
     throw new TracefolioError("git_read_failed", "Operation could not be completed.", 4);
+  }
+}
+
+function setOwn<T>(obj: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(obj, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function getOwn<T>(obj: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function cloneOwnRecord<T>(src: Readonly<Record<string, T>>): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const [k, v] of Object.entries(src)) {
+    setOwn(out, k, v);
+  }
+  return out;
+}
+
+function preserveOwnRecordKeys(
+  target: Record<string, string>,
+  source: Readonly<Record<string, string>>,
+): void {
+  if (
+    Object.hasOwn(source, "__proto__") &&
+    !Object.hasOwn(target, "__proto__") &&
+    typeof source["__proto__"] === "string"
+  ) {
+    setOwn(target, "__proto__", source["__proto__"]);
   }
 }
 
@@ -189,8 +228,28 @@ export class LocalGitProvider implements SourceProvider {
   }
 
   private _requireRoot(req: SourceRequest): void {
+    const parsed = path.parse(req.locator);
+    const leafPath =
+      req.locator.length > parsed.root.length
+        ? req.locator.replace(/[\\/]+$/, "")
+        : req.locator;
+    let isSymlink = false;
+    try {
+      isSymlink = fs.lstatSync(leafPath).isSymbolicLink();
+    } catch {
+      // Non-existent or inaccessible locator: let git_read_failed handle it matching Python.
+    }
+    if (isSymlink) {
+      logger.warn("symlink_locator_rejected", "unsafe_root");
+      throw new TracefolioError(
+        "unsafe_root",
+        "Repository root cannot be a symbolic link.",
+        2,
+      );
+    }
     const top = this._git(req, ["rev-parse", "--show-toplevel"]).toString("utf8").trim();
     if (!top || !pathsEqualResolved(top, req.locator)) {
+      logger.warn("git_root_mismatch", "git_root_required");
       throw new TracefolioError(
         "git_root_required",
         "Bind the repository root and narrow scope using include paths.",
@@ -214,6 +273,7 @@ export class LocalGitProvider implements SourceProvider {
     }
     const mode = this._git(req, ["ls-tree", "--end-of-options", safeRev, filePath]);
     if (mode.byteLength >= 6 && mode.subarray(0, 6).equals(SYMLINK_MODE_BYTES)) {
+      logger.warn("symlink_blob_rejected", "symlink_not_followed");
       throw new TracefolioError("symlink_not_followed", "Operation could not be completed.", 3);
     }
     const raw = this._git(req, ["cat-file", "--end-of-options", "blob", spec]);
@@ -352,7 +412,7 @@ export class LocalGitProvider implements SourceProvider {
       }
       const mode = parts[1];
       const sha = parts[3];
-      changed[filePath] = mode.startsWith("100") ? sha : null;
+      setOwn(changed, filePath, mode.startsWith("100") ? sha : null);
     }
     return changed;
   }
@@ -390,7 +450,12 @@ export class LocalGitProvider implements SourceProvider {
       `${safeHead}..${current}`,
       "--",
     ]);
-    const count = Number.parseInt(countRaw.toString("utf8").trim(), 10);
+    const countText = countRaw.toString("utf8").trim();
+    const count = Number(countText);
+    if (!/^\d+$/.test(countText) || !Number.isSafeInteger(count)) {
+      logger.warn("git_count_invalid", "git_read_failed");
+      throw new TracefolioError("git_read_failed", "Operation could not be completed.", 4);
+    }
     const paths = Object.keys(this._changedBlobs(req, safeHead, current)).sort(compareCodePoints);
     return {
       current_head: current,
@@ -428,10 +493,11 @@ export class LocalGitProvider implements SourceProvider {
         continue;
       }
       if (mode === "120000") {
+        logger.warn("symlink_blob_rejected", "symlink_not_followed");
         limitations.push("symlink_not_followed");
         continue;
       }
-      treeBlobs[filePath] = blobSha;
+      setOwn(treeBlobs, filePath, blobSha);
     }
     return [treeBlobs, limitations];
   }
@@ -467,11 +533,17 @@ export class LocalGitProvider implements SourceProvider {
         }
       }
       const skippedLims = [...new Set(Object.values(cursor.skipped))].sort(compareCodePoints);
-      return CollectionResultSchema.parse({
+      logger.info("collect_source_completed:mode=snapshot,fast_path=true,records=0,pending=0");
+      const fastResult = CollectionResultSchema.parse({
         cursor,
         coverage: makeCoverage(req, current, skippedLims.length === 0, skippedLims),
         fast_path: true,
       });
+      preserveOwnRecordKeys(fastResult.cursor.inventory, cursor.inventory);
+      preserveOwnRecordKeys(fastResult.cursor.baseline, cursor.baseline);
+      preserveOwnRecordKeys(fastResult.cursor.skipped, cursor.skipped);
+      preserveOwnRecordKeys(fastResult.cursor.path_attributions, cursor.path_attributions);
+      return fastResult;
     }
 
     const target = prev.target && prev.pending.length > 0 ? prev.target : current;
@@ -479,8 +551,8 @@ export class LocalGitProvider implements SourceProvider {
     let limitations: string[] = [];
     let baseline: Record<string, string> =
       prev.target === safeTarget && prev.pending.length > 0
-        ? { ...prev.baseline }
-        : { ...prev.inventory };
+        ? cloneOwnRecord(prev.baseline)
+        : cloneOwnRecord(prev.inventory);
 
     let safePrevHead: string | null = null;
     if (prev.head) {
@@ -497,7 +569,7 @@ export class LocalGitProvider implements SourceProvider {
       baseline = {};
       for (const [p, sha] of Object.entries(before)) {
         if (snapshotScopeAllows(prev.snapshot_scope, p)) {
-          baseline[p] = sha;
+          setOwn(baseline, p, sha);
         }
       }
     }
@@ -508,14 +580,14 @@ export class LocalGitProvider implements SourceProvider {
       safePrevHead &&
       snapshotScopesEqual(prev.snapshot_scope, req.snapshot_scope)
     ) {
-      treeBlobs = { ...baseline };
+      treeBlobs = cloneOwnRecord(baseline);
       for (const [filePath, sha] of Object.entries(
         this._changedBlobs(req, safePrevHead, safeTarget),
       )) {
         if (sha === null) {
           delete treeBlobs[filePath];
         } else {
-          treeBlobs[filePath] = sha;
+          setOwn(treeBlobs, filePath, sha);
         }
       }
     } else {
@@ -523,31 +595,31 @@ export class LocalGitProvider implements SourceProvider {
     }
 
     let selected: string[];
-    const inventory: Record<string, string> = {};
+    let inventory: Record<string, string> = {};
     const skipped: Record<string, string> = {};
 
     if (prev.target === safeTarget && prev.pending.length > 0) {
       selected = prev.pending.filter((p) => Object.hasOwn(treeBlobs, p));
-      Object.assign(inventory, prev.inventory);
+      inventory = cloneOwnRecord(prev.inventory);
       for (const [p, r] of Object.entries(prev.skipped)) {
         if (Object.hasOwn(treeBlobs, p)) {
-          skipped[p] = r;
+          setOwn(skipped, p, r);
         }
       }
     } else {
       selected = [];
       const sortedTreePaths = Object.keys(treeBlobs).sort(compareCodePoints);
       for (const p of sortedTreePaths) {
-        const sha = treeBlobs[p];
-        if (baseline[p] !== sha) {
+        const sha = getOwn(treeBlobs, p)!;
+        if (getOwn(baseline, p) !== sha) {
           selected.push(p);
         } else {
-          inventory[p] = sha;
+          setOwn(inventory, p, sha);
         }
       }
       for (const [p, r] of Object.entries(prev.skipped)) {
-        if (Object.hasOwn(treeBlobs, p) && baseline[p] === treeBlobs[p]) {
-          skipped[p] = r;
+        if (Object.hasOwn(treeBlobs, p) && getOwn(baseline, p) === getOwn(treeBlobs, p)) {
+          setOwn(skipped, p, r);
         }
       }
     }
@@ -574,7 +646,7 @@ export class LocalGitProvider implements SourceProvider {
       pathAttributions = {};
       for (const [p, v] of Object.entries(prev.path_attributions)) {
         if (Object.hasOwn(treeBlobs, p)) {
-          pathAttributions[p] = v;
+          setOwn(pathAttributions, p, v);
         }
       }
     }
@@ -586,9 +658,8 @@ export class LocalGitProvider implements SourceProvider {
     for (const filePath of selected) {
       try {
         const [text, metadata] = await this._snapshotBlob(req, safeTarget, filePath);
-        const attr = (
-          Object.hasOwn(pathAttributions, filePath) ? pathAttributions[filePath] : "unverified"
-        ) as EvidenceRecord["attribution"];
+        const attr = (getOwn(pathAttributions, filePath) ??
+          "unverified") as EvidenceRecord["attribution"];
         records.push(
           makeEvidence(req, safeTarget, filePath, text, {
             origin: "snapshot",
@@ -596,15 +667,15 @@ export class LocalGitProvider implements SourceProvider {
             ...metadataToEvidenceOptions(metadata),
           }),
         );
-        inventory[filePath] = treeBlobs[filePath];
+        setOwn(inventory, filePath, getOwn(treeBlobs, filePath)!);
         delete skipped[filePath];
         invalidated.push(filePath);
       } catch (error) {
         if (error instanceof TracefolioError) {
           limitations.push(error.code);
           if (isPermanentContentError(error.code)) {
-            inventory[filePath] = treeBlobs[filePath];
-            skipped[filePath] = error.code;
+            setOwn(inventory, filePath, getOwn(treeBlobs, filePath)!);
+            setOwn(skipped, filePath, error.code);
             continue;
           }
           retry.push(filePath);
@@ -668,13 +739,24 @@ export class LocalGitProvider implements SourceProvider {
       activity_source: activitySrc,
     });
 
-    return CollectionResultSchema.parse({
+    logger.info(
+      `collect_source_completed:mode=snapshot,fast_path=false,records=${records.length},pending=${pending.length}`,
+    );
+
+    const result = CollectionResultSchema.parse({
       evidence: records,
       cursor,
       coverage: makeCoverage(req, safeTarget, complete, limitations),
       invalidated_paths: [...new Set(invalidated)].sort(compareCodePoints),
       changed: records.length > 0,
     });
+    preserveOwnRecordKeys(result.cursor.inventory, inventory);
+    if (pending.length > 0) {
+      preserveOwnRecordKeys(result.cursor.baseline, baseline);
+    }
+    preserveOwnRecordKeys(result.cursor.skipped, skipped);
+    preserveOwnRecordKeys(result.cursor.path_attributions, pathAttributions);
+    return result;
   }
 
   async collectSource(
@@ -713,6 +795,7 @@ export class LocalGitProvider implements SourceProvider {
             });
           }
         }
+        logger.info("collect_source_completed:mode=commits,fast_path=true,records=0,pending=0");
         return CollectionResultSchema.parse({
           cursor,
           coverage: makeCoverage(req, target, true),
@@ -732,6 +815,7 @@ export class LocalGitProvider implements SourceProvider {
         ) {
           base = null;
           warnings.push("history_reconciled");
+          logger.warn("history_reconciled");
         } else {
           base = safeBase;
         }
@@ -885,6 +969,10 @@ export class LocalGitProvider implements SourceProvider {
       last_activity_at: lastAt,
       activity_source: activitySrc,
     });
+
+    logger.info(
+      `collect_source_completed:mode=commits,fast_path=false,records=${records.length},pending=${pending.length}`,
+    );
 
     return CollectionResultSchema.parse({
       evidence: records,
