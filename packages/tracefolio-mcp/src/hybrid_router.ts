@@ -150,17 +150,41 @@ export function invokePythonSidecar(
 
   const logger = createLogger("hybrid_router", options.logSink);
   const env = options.env ?? process.env;
-  const pythonBin =
-    options.pythonBin ||
-    env.TRACEFOLIO_PYTHON_BIN ||
+  const rawBin =
+    options.pythonBin ??
+    env.TRACEFOLIO_PYTHON_BIN ??
     (process.platform === "win32" ? "python" : "python3");
+  const pythonBin = typeof rawBin === "string" ? rawBin.trim() : "";
+  if (!pythonBin || /[\0\r\n]/.test(pythonBin)) {
+    logger.warn("python_sidecar_invalid_bin", "python_sidecar_failed");
+    return Promise.reject(
+      new TracefolioError(
+        "python_sidecar_failed",
+        "Invalid Python binary configuration.",
+        4,
+      ),
+    );
+  }
+
   const timeoutMs = options.timeoutMs ?? DEFAULT_SIDECAR_TIMEOUT_MS;
   const maxBuffer = options.maxBuffer ?? DEFAULT_SIDECAR_MAX_BUFFER;
-  const requestBody = canonicalJson({
-    tool: toolName,
-    args,
-    home: options.home ?? null,
-  });
+  let requestBody: string;
+  try {
+    requestBody = canonicalJson({
+      tool: toolName,
+      args,
+      home: options.home ?? null,
+    });
+  } catch {
+    logger.warn("python_sidecar_serialize_failed", "python_sidecar_failed");
+    return Promise.reject(
+      new TracefolioError(
+        "python_sidecar_failed",
+        "Python sidecar arguments could not be serialized.",
+        4,
+      ),
+    );
+  }
 
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     const child = execFile(
@@ -169,6 +193,7 @@ export function invokePythonSidecar(
       {
         shell: false,
         timeout: timeoutMs,
+        killSignal: "SIGKILL",
         maxBuffer,
         windowsHide: true,
         env,
@@ -176,6 +201,9 @@ export function invokePythonSidecar(
       },
       (err, stdout) => {
         if (err) {
+          if (!child.killed && child.exitCode === null) {
+            child.kill("SIGKILL");
+          }
           logger.warn("python_sidecar_failed", "sidecar_error");
           reject(
             new TracefolioError(

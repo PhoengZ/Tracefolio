@@ -226,9 +226,20 @@ test("scanSnapshot and collectProjects handle scopes, fast_path, BigInt file_sta
       (err: unknown) => err instanceof TracefolioError && err.code === "invalid_scan_scope",
     );
 
-    // invalid snapshot directory glob rejected
+    // invalid snapshot directory glob, non-ASCII space (NBSP), and non-array rejected
     await assert.rejects(
       () => collectProjects(config, ["demo"], { excludeDirs: { main: ["gen*"] } }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "invalid_snapshot_directory",
+    );
+    await assert.rejects(
+      () => collectProjects(config, ["demo"], { excludeDirs: { main: ["dir\u00a0name"] } }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "invalid_snapshot_directory",
+    );
+    await assert.rejects(
+      () =>
+        collectProjects(config, ["demo"], {
+          excludeDirs: { main: "not-an-array" as unknown as string[] },
+        }),
       (err: unknown) => err instanceof TracefolioError && err.code === "invalid_snapshot_directory",
     );
 
@@ -370,6 +381,31 @@ test("createHybridRouter routes ts, python, hybrid, and read-only shadowVerify s
   await assert.rejects(
     () => invokePythonSidecar("malicious_tool", {}),
     (err: unknown) => err instanceof TracefolioError && err.code === "unknown_tool",
+  );
+
+  // invokePythonSidecar rejects empty, whitespace, and control-char pythonBin
+  for (const badBin of ["", "   ", "python\n", "python\r", "python\0"]) {
+    await assert.rejects(
+      () => invokePythonSidecar("portfolio_status", {}, { pythonBin: badBin }),
+      (err: unknown) =>
+        err instanceof TracefolioError &&
+        err.code === "python_sidecar_failed" &&
+        err.exitCode === 4,
+    );
+  }
+
+  // invokePythonSidecar rejects non-serializable args via Promise (never throws synchronously)
+  let returnedPromise: Promise<Record<string, unknown>> | undefined;
+  assert.doesNotThrow(() => {
+    returnedPromise = invokePythonSidecar("portfolio_status", { bad: Number.NaN });
+  });
+  assert.ok(returnedPromise instanceof Promise);
+  await assert.rejects(
+    () => returnedPromise!,
+    (err: unknown) =>
+      err instanceof TracefolioError &&
+      err.code === "python_sidecar_failed" &&
+      err.exitCode === 4,
   );
 });
 
@@ -579,6 +615,14 @@ test("MCP server end-to-end Round 1 confirm + Round 2 edit, GitHub OAuth, and Re
     const packet = pktResp.packet as InvestigationPacket;
 
     const prop = buildProposalForPacket(packet, "checkpoint");
+
+    // Explicit empty project_id must NOT be silently overwritten (matches Python setdefault)
+    const emptyProjIdRes = await app.callTool("proposal_apply", {
+      project_id: "rag-router",
+      proposal: { ...prop, project_id: "" },
+    });
+    assert.equal(emptyProjIdRes.error, "invalid_proposal");
+
     const pub1 = await app.callTool("proposal_apply", {
       project_id: "rag-router",
       proposal: prop,
