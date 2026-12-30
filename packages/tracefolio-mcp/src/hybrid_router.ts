@@ -154,8 +154,9 @@ export function invokePythonSidecar(
     options.pythonBin ??
     env.TRACEFOLIO_PYTHON_BIN ??
     (process.platform === "win32" ? "python" : "python3");
-  const pythonBin = typeof rawBin === "string" ? rawBin.trim() : "";
-  if (!pythonBin || /[\0\r\n]/.test(pythonBin)) {
+  const hasInvalidControl = typeof rawBin !== "string" || /[\0\r\n]/.test(rawBin);
+  const pythonBin = hasInvalidControl ? "" : rawBin.trim();
+  if (!pythonBin) {
     logger.warn("python_sidecar_invalid_bin", "python_sidecar_failed");
     return Promise.reject(
       new TracefolioError(
