@@ -16,8 +16,6 @@ import {
 } from "../src/collection.js";
 import {
   createHybridRouter,
-  invokePythonSidecar,
-  isShadowSafeCall,
   resolveEngineMode,
   VALID_TOOL_NAMES,
 } from "../src/hybrid_router.js";
@@ -286,30 +284,28 @@ test("scanSnapshot and collectProjects handle scopes, fast_path, BigInt file_sta
 // 2. hybrid_router.ts unit tests
 // =============================================================================
 
-test("resolveEngineMode defaults to ts and safely falls back with WARN on invalid value", () => {
+test("resolveEngineMode always returns ts and logs WARN on legacy or invalid TRACEFOLIO_ENGINE", () => {
   const logs: string[] = [];
   assert.equal(resolveEngineMode({}, (l) => logs.push(l)), "ts");
-  assert.equal(resolveEngineMode({ TRACEFOLIO_ENGINE: "python" }, (l) => logs.push(l)), "python");
-  assert.equal(resolveEngineMode({ TRACEFOLIO_ENGINE: "HYBRID" }, (l) => logs.push(l)), "hybrid");
+  assert.equal(resolveEngineMode({ TRACEFOLIO_ENGINE: "ts" }, (l) => logs.push(l)), "ts");
   assert.equal(logs.length, 0);
 
+  assert.equal(resolveEngineMode({ TRACEFOLIO_ENGINE: "python" }, (l) => logs.push(l)), "ts");
+  assert.equal(resolveEngineMode({ TRACEFOLIO_ENGINE: "HYBRID" }, (l) => logs.push(l)), "ts");
+  assert.equal(logs.length, 2);
+  assert.equal(JSON.parse(logs[0]).log_level, "WARN");
+  assert.equal(JSON.parse(logs[0]).action, "legacy_engine_removed");
+  assert.equal(JSON.parse(logs[1]).action, "legacy_engine_removed");
+
   assert.equal(resolveEngineMode({ TRACEFOLIO_ENGINE: "bogus" }, (l) => logs.push(l)), "ts");
-  assert.equal(logs.length, 1);
-  const parsed = JSON.parse(logs[0]);
+  assert.equal(logs.length, 3);
+  const parsed = JSON.parse(logs[2]);
   assert.equal(parsed.log_level, "WARN");
   assert.equal(parsed.action, "invalid_engine_mode");
 });
 
-test("createHybridRouter routes ts, python, hybrid, and read-only shadowVerify safely", async () => {
+test("createHybridRouter enforces 14-tool allowlist and supports handlerOverrides", async () => {
   assert.equal(VALID_TOOL_NAMES.size, 14);
-  assert.equal(isShadowSafeCall("portfolio_status", {}), true);
-  assert.equal(isShadowSafeCall("portfolio_summarize", {}), true);
-  assert.equal(isShadowSafeCall("source_manage", { action: "list" }), true);
-  assert.equal(isShadowSafeCall("source_manage", { action: "remove" }), false);
-  assert.equal(isShadowSafeCall("resume_render", { action: "get_profile" }), true);
-  assert.equal(isShadowSafeCall("resume_render", { action: "check_layout" }), true);
-  assert.equal(isShadowSafeCall("resume_render", { action: "render" }), false);
-  assert.equal(isShadowSafeCall("evidence_edit", { action: "add_evidence" }), false);
 
   const calls: string[] = [];
   const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record<string, unknown>>> = {};
@@ -319,95 +315,30 @@ test("createHybridRouter routes ts, python, hybrid, and read-only shadowVerify s
       return { engine: "ts", tool: name };
     };
   }
-  const pyInvoker = async (name: string) => {
-    calls.push(`py:${name}`);
-    return { engine: "py", tool: name };
-  };
 
-  // Engine = ts
-  const tsRouter = createHybridRouter(handlers, { engine: "ts", pythonInvoker: pyInvoker });
-  assert.deepEqual(await tsRouter.dispatch("portfolio_status", {}), {
+  const router = createHybridRouter(handlers);
+  assert.equal(router.engine, "ts");
+  assert.deepEqual(await router.dispatch("portfolio_status", {}), {
     engine: "ts",
     tool: "portfolio_status",
   });
   assert.deepEqual(calls, ["ts:portfolio_status"]);
 
-  // Engine = python (kill-switch)
-  calls.length = 0;
-  const pyRouter = createHybridRouter(handlers, { engine: "python", pythonInvoker: pyInvoker });
-  assert.deepEqual(await pyRouter.dispatch("portfolio_status", {}), {
-    engine: "py",
-    tool: "portfolio_status",
-  });
-  assert.deepEqual(calls, ["py:portfolio_status"]);
-
-  // Engine = hybrid (selective proxy)
-  calls.length = 0;
-  const hybridRouter = createHybridRouter(handlers, {
-    engine: "hybrid",
-    hybridPythonTools: new Set(["portfolio_summarize"]),
-    pythonInvoker: pyInvoker,
-  });
-  assert.deepEqual(await hybridRouter.dispatch("portfolio_status", {}), {
-    engine: "ts",
-    tool: "portfolio_status",
-  });
-  assert.deepEqual(await hybridRouter.dispatch("portfolio_summarize", {}), {
-    engine: "py",
-    tool: "portfolio_summarize",
-  });
-  assert.deepEqual(calls, ["ts:portfolio_status", "py:portfolio_summarize"]);
-
-  // Shadow verify: logs mismatch on read-only call without altering TS response, skips mutating call
-  calls.length = 0;
-  const shadowLogs: string[] = [];
-  const shadowRouter = createHybridRouter(handlers, {
-    engine: "ts",
-    shadowVerify: true,
-    pythonInvoker: pyInvoker,
-    logSink: (l) => shadowLogs.push(l),
-  });
-  const resReadOnly = await shadowRouter.dispatch("portfolio_status", {});
-  assert.deepEqual(resReadOnly, { engine: "ts", tool: "portfolio_status" });
-  assert.deepEqual(calls, ["ts:portfolio_status", "py:portfolio_status"]);
-  assert.equal(shadowLogs.length, 1);
-  assert.equal(JSON.parse(shadowLogs[0]).action, "shadow_verify_mismatch");
-
-  calls.length = 0;
-  await shadowRouter.dispatch("evidence_edit", { action: "add_evidence" });
-  assert.deepEqual(calls, ["ts:evidence_edit"]);
-
-  // invokePythonSidecar rejects non-allowlisted tool names
+  // Rejects non-allowlisted tool names
   await assert.rejects(
-    () => invokePythonSidecar("malicious_tool", {}),
+    () => router.dispatch("malicious_tool", {}),
     (err: unknown) => err instanceof TracefolioError && err.code === "unknown_tool",
   );
 
-  // invokePythonSidecar rejects empty, whitespace, and control-char pythonBin
-  for (const badBin of ["", "   ", "python\n", "python\r", "\npython", "python\0foo", "python\nfoo"]) {
-    await assert.rejects(
-      () => invokePythonSidecar("portfolio_status", {}, { pythonBin: badBin }),
-      (err: unknown) =>
-        err instanceof TracefolioError &&
-        err.code === "python_sidecar_failed" &&
-        err.safeMessage === "Invalid Python binary configuration." &&
-        err.exitCode === 4,
-    );
-  }
-
-  // invokePythonSidecar rejects non-serializable args via Promise (never throws synchronously)
-  let returnedPromise: Promise<Record<string, unknown>> | undefined;
-  assert.doesNotThrow(() => {
-    returnedPromise = invokePythonSidecar("portfolio_status", { bad: Number.NaN });
+  // Supports targeted handlerOverrides for testing
+  const overrideRouter = createHybridRouter(handlers, {
+    handlerOverrides: {
+      portfolio_summarize: async () => ({ overridden: true }),
+    },
   });
-  assert.ok(returnedPromise instanceof Promise);
-  await assert.rejects(
-    () => returnedPromise!,
-    (err: unknown) =>
-      err instanceof TracefolioError &&
-      err.code === "python_sidecar_failed" &&
-      err.exitCode === 4,
-  );
+  assert.deepEqual(await overrideRouter.dispatch("portfolio_summarize", {}), {
+    overridden: true,
+  });
 });
 
 // =============================================================================
@@ -780,12 +711,11 @@ test("MCP server end-to-end Round 1 confirm + Round 2 edit, GitHub OAuth, and Re
 
 test("MCP server catches unexpected non-TracefolioError safely without leaking internal details", async () => {
   const logs: string[] = [];
-  const explodingInvoker = async () => {
+  const explodingHandler = async () => {
     throw new Error("SECRET_INTERNAL_PATH_C:\\Users\\secret\\token_ghp_12345");
   };
   const app = createTracefolioServer({
-    engine: "python",
-    pythonInvoker: explodingInvoker,
+    handlerOverrides: { source_manage: explodingHandler },
     logSink: (line) => logs.push(line),
   });
   const res = await app.callTool("source_manage", { action: "list" });

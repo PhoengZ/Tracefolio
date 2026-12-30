@@ -136,9 +136,12 @@ Set `exclude_dirs={"code": []}` to reset it. Configured path and privacy rules s
 ## Development & Verification
 
 ```text
-python -m ruff check .
-python -m pytest -q
+cd packages/tracefolio-mcp
+npm ci
+npm run typecheck
+npm test
+npm run build
 git diff --check
 ```
 
-All tests use synthetic fixtures and mocked GitHub/Keyring transports (zero live network calls or private repositories). See [docs/security.md](docs/security.md) for security boundaries.
+All tests run on pure Node.js 22+ using synthetic fixtures and mocked GitHub/Keyring transports (zero live network calls, zero Python runtime required). See [docs/security.md](docs/security.md) for security boundaries.
