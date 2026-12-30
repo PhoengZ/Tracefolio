@@ -21,7 +21,7 @@ import {
 } from "../src/sources/local_git.js";
 
 function makeTempDir(prefix = "tracefolio-local-git-"): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
 }
 
 function testGit(
