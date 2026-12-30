@@ -375,6 +375,8 @@ export class WindowsKeyringBackend implements KeyringBackend {
 // ---------------------------------------------------------------------------
 
 const MACOS_NOT_FOUND_RE = /could not be found|errSecItemNotFound/i;
+const MACOS_ACCESS_ERROR_RE =
+  /interaction is not allowed|denied|locked|authorization|errSecAuthFailed|errSecInteractionNotAllowed/i;
 const MACOS_BENIGN_DELETE_RE = /could not be found|errSecItemNotFound|password has been deleted/i;
 const UNSAFE_SECURITY_LINE_RE = /[\0\r\n]/;
 
@@ -455,16 +457,16 @@ export class MacOSKeyringBackend implements KeyringBackend {
   deletePassword(service: string, username: string): boolean {
     const cmd = `delete-generic-password -s ${quoteSecurityArg(service)} -a ${quoteSecurityArg(username)}\n`;
     const res = this.runInteractive(cmd, "delete");
+    if (
+      (res.status === 44 || MACOS_NOT_FOUND_RE.test(res.stderr)) &&
+      !MACOS_ACCESS_ERROR_RE.test(res.stderr)
+    ) {
+      return false;
+    }
     const unexpectedStderr = res.stderr
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !MACOS_BENIGN_DELETE_RE.test(line));
-    if (
-      unexpectedStderr.length === 0 &&
-      (res.status === 44 || MACOS_NOT_FOUND_RE.test(res.stderr))
-    ) {
-      return false;
-    }
     if (res.status !== 0 || unexpectedStderr.length > 0) {
       logger.debug("macos_keyring_delete_error", "security_error");
       throw new TracefolioError(
