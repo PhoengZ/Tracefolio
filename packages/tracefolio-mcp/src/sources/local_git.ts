@@ -39,10 +39,15 @@ import { TracefolioError } from "../errors.js";
 import { createLogger } from "../logger.js";
 import { pathAllowed, resolvePathPermissive, safeRelative } from "../privacy.js";
 import {
+  computeOutOfScopeBoundaryDirs,
+  evaluateScopeDrift,
+  hasAllowlistScope,
   isPermanentContentError,
   makeCoverage,
   makeEvidence,
   snapshotPathAllowed,
+  unscopedPrivacyAllowed,
+  type ScanPathsOptions,
   type ContextRequest,
   type MakeEvidenceOptions,
   type SourceProvider,
@@ -420,13 +425,28 @@ export class LocalGitProvider implements SourceProvider {
   async checkUpdates(req: SourceRequest, cursor: SourceCursor): Promise<Record<string, unknown>> {
     const current = this._resolveHead(req);
     if (current === cursor.head) {
-      return {
+      const response: Record<string, unknown> = {
         status: "unchanged",
         current_head: current,
         commit_count: 0,
         paths: [],
         path_count: 0,
       };
+      if (hasAllowlistScope(req)) {
+        const allPaths = this._unscopedTreePaths(req, current);
+        const drift = evaluateScopeDrift(
+          allPaths,
+          req,
+          cursor.acknowledged_out_of_scope_dirs,
+          Object.keys(cursor.inventory).length > 0,
+        );
+        if (drift.scope_drift) {
+          response.scope_drift = true;
+          response.out_of_scope_dirs = drift.out_of_scope_dirs;
+          response.out_of_scope_path_count = drift.out_of_scope_path_count;
+        }
+      }
+      return response;
     }
     if (!cursor.head) {
       return { current_head: current, status: "initial" };
@@ -457,7 +477,7 @@ export class LocalGitProvider implements SourceProvider {
       throw new TracefolioError("git_read_failed", "Operation could not be completed.", 4);
     }
     const paths = Object.keys(this._changedBlobs(req, safeHead, current)).sort(compareCodePoints);
-    return {
+    const response: Record<string, unknown> = {
       current_head: current,
       status: "changed",
       commit_count: count,
@@ -465,6 +485,49 @@ export class LocalGitProvider implements SourceProvider {
       path_count: paths.length,
       truncated: paths.length > 200,
     };
+    if (hasAllowlistScope(req)) {
+      const allPaths = this._unscopedTreePaths(req, current);
+      const drift = evaluateScopeDrift(
+        allPaths,
+        req,
+        cursor.acknowledged_out_of_scope_dirs,
+        Object.keys(cursor.inventory).length > 0,
+      );
+      if (drift.scope_drift) {
+        response.scope_drift = true;
+        response.out_of_scope_dirs = drift.out_of_scope_dirs;
+        response.out_of_scope_path_count = drift.out_of_scope_path_count;
+      }
+    }
+    return response;
+  }
+
+  private _unscopedTreePaths(req: SourceRequest, target: string): string[] {
+    const safeTarget = assertSafeGitRevision(target, "git_read_failed");
+    const rawTree = this._git(req, ["ls-tree", "-r", "-z", "--end-of-options", safeTarget])
+      .toString("utf8")
+      .split("\0");
+    const paths: string[] = [];
+    for (const entry of rawTree) {
+      if (!entry || !entry.includes("\t")) {
+        continue;
+      }
+      const [header, filePath] = splitMax(entry, "\t", 1);
+      if (!unscopedPrivacyAllowed(req, filePath)) {
+        continue;
+      }
+      const parts = header.trim().split(/\s+/);
+      if (parts.length < 3) {
+        continue;
+      }
+      const mode = parts[0];
+      const objType = parts[1];
+      if (objType !== "blob" || mode === "120000") {
+        continue;
+      }
+      paths.push(filePath);
+    }
+    return paths.sort(compareCodePoints);
   }
 
   _snapshotTree(req: SourceRequest, target: string): [Record<string, string>, string[]] {
@@ -502,8 +565,11 @@ export class LocalGitProvider implements SourceProvider {
     return [treeBlobs, limitations];
   }
 
-  async scanPaths(req: SourceRequest): Promise<string[]> {
+  async scanPaths(req: SourceRequest, options?: ScanPathsOptions): Promise<string[]> {
     const current = this._resolveHead(req);
+    if (options?.includeOutOfScope) {
+      return this._unscopedTreePaths(req, current);
+    }
     const [blobs] = this._snapshotTree(req, current);
     return Object.keys(blobs).sort(compareCodePoints);
   }
@@ -521,16 +587,28 @@ export class LocalGitProvider implements SourceProvider {
       snapshotScopesEqual(prev.snapshot_scope, req.snapshot_scope)
     ) {
       let cursor = prev;
-      if (prev.first_activity_at === null || prev.last_activity_at === null) {
-        const [firstAt, lastAt, src] = this._activityBounds(req, current, prev);
-        if (firstAt || lastAt) {
-          cursor = SourceCursorSchema.parse({
-            ...prev,
-            first_activity_at: firstAt,
-            last_activity_at: lastAt,
-            activity_source: src,
-          });
-        }
+      let nextAck = prev.acknowledged_out_of_scope_dirs;
+      if (nextAck === null) {
+        nextAck = hasAllowlistScope(req)
+          ? computeOutOfScopeBoundaryDirs(this._unscopedTreePaths(req, current), req).boundaryDirs
+          : [];
+      }
+      if (
+        prev.first_activity_at === null ||
+        prev.last_activity_at === null ||
+        nextAck !== prev.acknowledged_out_of_scope_dirs
+      ) {
+        const [firstAt, lastAt, src] =
+          prev.first_activity_at === null || prev.last_activity_at === null
+            ? this._activityBounds(req, current, prev)
+            : [prev.first_activity_at, prev.last_activity_at, prev.activity_source];
+        cursor = SourceCursorSchema.parse({
+          ...prev,
+          acknowledged_out_of_scope_dirs: nextAck,
+          first_activity_at: firstAt,
+          last_activity_at: lastAt,
+          activity_source: src,
+        });
       }
       const skippedLims = [...new Set(Object.values(cursor.skipped))].sort(compareCodePoints);
       logger.info("collect_source_completed:mode=snapshot,fast_path=true,records=0,pending=0");
@@ -723,6 +801,14 @@ export class LocalGitProvider implements SourceProvider {
     const complete = pending.length === 0 && limitations.length === 0;
     const [firstAt, lastAt, activitySrc] = this._activityBounds(req, safeTarget, prev);
 
+    const acknowledgedDirs =
+      pending.length > 0
+        ? prev.acknowledged_out_of_scope_dirs
+        : hasAllowlistScope(req)
+          ? computeOutOfScopeBoundaryDirs(this._unscopedTreePaths(req, safeTarget), req)
+              .boundaryDirs
+          : [];
+
     const cursor = SourceCursorSchema.parse({
       fingerprint: prev.fingerprint,
       head: pending.length > 0 ? prev.head : safeTarget,
@@ -731,6 +817,7 @@ export class LocalGitProvider implements SourceProvider {
       inventory,
       baseline: pending.length > 0 ? baseline : {},
       skipped,
+      acknowledged_out_of_scope_dirs: acknowledgedDirs,
       authorship_head: authorshipHead,
       authorship_mode: authorshipMode,
       path_attributions: pathAttributions,

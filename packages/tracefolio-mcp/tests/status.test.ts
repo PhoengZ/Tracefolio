@@ -255,6 +255,8 @@ test("uncollected project returns missing with no_generation and empty source cu
       {
         source_id: "code",
         kind: "local_directory",
+        include_paths: ["**"],
+        exclude_paths: [],
         snapshot_scope: {},
         collection_mode: "snapshot",
         head: null,
@@ -304,6 +306,8 @@ test("settled ready project returns reuse with full source summary and performs 
       {
         source_id: "code",
         kind: "local_directory",
+        include_paths: ["**"],
+        exclude_paths: [],
         snapshot_scope: { include_dirs: ["src"], exclude_dirs: ["dist"] },
         collection_mode: "snapshot",
         head: "head-abc123",
@@ -712,6 +716,44 @@ test("edge cases: if/elif incomplete semantics, missing affected source, and ini
     const resGhost = await inspectProject(store, route);
     assert.equal(resGhost.analysis_action, "blocked");
     assert.deepEqual(resGhost.reasons, ["source_incomplete"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("inspectProject marks has_updates=true on scope_drift even when status is unchanged and exposes include/exclude paths", async () => {
+  const tmp = makeTempDir("tf-status-drift-");
+  try {
+    const { cfg, store, route } = setupWorkspace(tmp, {
+      sources: [
+        {
+          source_id: "code",
+          kind: "local_directory",
+          collection_mode: "snapshot",
+          root_path: path.join(tmp, "repo"),
+          include_paths: ["src/py/**"],
+          exclude_paths: ["dist/**"],
+        },
+      ],
+    });
+    publishReadyProject(store, cfg, route);
+
+    const status = await inspectProject(store, route, {
+      checkUpdates: true,
+      providers: {
+        local_directory: makeMockProvider(() => ({
+          status: "unchanged",
+          scope_drift: true,
+          out_of_scope_dirs: ["packages"],
+          out_of_scope_path_count: 3,
+        })),
+      },
+    });
+    assert.equal(status.has_updates, true);
+    assert.deepEqual(status.sources[0].include_paths, ["src/py/**"]);
+    assert.deepEqual(status.sources[0].exclude_paths, ["dist/**"]);
+    assert.equal(status.sources[0].update?.scope_drift, true);
+    assert.deepEqual(status.sources[0].update?.out_of_scope_dirs, ["packages"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

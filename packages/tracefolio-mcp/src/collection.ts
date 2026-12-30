@@ -24,7 +24,12 @@ import {
 } from "./fingerprints.js";
 import { createLogger } from "./logger.js";
 import { pathAllowed, safeRelative, sanitizeText, type PrivacyPolicy } from "./privacy.js";
-import type { SourceProvider, SourceRequest } from "./sources/base.js";
+import {
+  makeEvidence,
+  snapshotPathAllowed,
+  type SourceProvider,
+  type SourceRequest,
+} from "./sources/base.js";
 import {
   GitHubApiProvider,
   type GitHubHttpClient,
@@ -159,11 +164,13 @@ function meaningful(ledger: AnalysisLedger): string {
 export interface ScanSnapshotOptions {
   readonly providers?: Partial<Record<string, SourceProvider>> | null;
   readonly offset?: number;
+  readonly includeOutOfScope?: boolean;
 }
 
 export interface ScanSnapshotResult {
   readonly project_id: string;
   readonly paths: Record<string, string[]>;
+  readonly out_of_scope_paths?: Record<string, string[]>;
   readonly file_count: number;
   readonly next_offset: number | null;
 }
@@ -177,6 +184,7 @@ export async function scanSnapshot(
   options: ScanSnapshotOptions = {},
 ): Promise<ScanSnapshotResult> {
   const offset = options.offset ?? 0;
+  const includeOutOfScope = options.includeOutOfScope ?? false;
   if (projectIds.length !== 1 || offset < 0) {
     throw new TracefolioError("invalid_scan_scope");
   }
@@ -189,36 +197,74 @@ export async function scanSnapshot(
     throw new TracefolioError("unknown_project");
   }
 
-  const entries: Array<[string, string]> = [];
+  let savedLedger: AnalysisLedger | null = null;
+  if (includeOutOfScope) {
+    try {
+      savedLedger = store.readState(projectId);
+    } catch {
+      savedLedger = null;
+    }
+  }
+
+  const entries: Array<[string, string, boolean]> = [];
   for (const source of route.sources) {
     const req = store.sourceRequest(projectId, source.source_id);
     req.source = { ...source, collection_mode: "snapshot" };
+    const effectiveReq: SourceRequest = {
+      ...req,
+      snapshot_scope:
+        savedLedger && getOwn(savedLedger.sources, source.source_id)
+          ? getOwn(savedLedger.sources, source.source_id)!.cursor.snapshot_scope
+          : req.snapshot_scope,
+    };
     const provider =
       (options.providers && getOwn(options.providers, source.kind)) ||
       providerFor(source.kind);
-    const scanned = await provider.scanPaths(req);
+    const scanned = await provider.scanPaths(
+      req,
+      includeOutOfScope ? { includeOutOfScope: true } : undefined,
+    );
     for (const relPath of scanned) {
-      entries.push([source.source_id, relPath]);
+      const isOutOfScope = includeOutOfScope && !snapshotPathAllowed(effectiveReq, relPath);
+      entries.push([source.source_id, relPath, isOutOfScope]);
     }
   }
 
   const page = entries.slice(offset, offset + 500);
   const paths: Record<string, string[]> = {};
-  for (const [sourceId, relPath] of page) {
+  const outOfScopePaths: Record<string, string[]> = {};
+  for (const [sourceId, relPath, isOutOfScope] of page) {
     let bucket = getOwn(paths, sourceId);
     if (!bucket) {
       bucket = [];
       setOwn(paths, sourceId, bucket);
     }
     bucket.push(relPath);
+    if (isOutOfScope) {
+      let oosBucket = getOwn(outOfScopePaths, sourceId);
+      if (!oosBucket) {
+        oosBucket = [];
+        setOwn(outOfScopePaths, sourceId, oosBucket);
+      }
+      oosBucket.push(relPath);
+    }
   }
   const end = offset + page.length;
-  return {
-    project_id: projectId,
-    paths,
-    file_count: entries.length,
-    next_offset: end < entries.length ? end : null,
-  };
+  const result: ScanSnapshotResult = includeOutOfScope
+    ? {
+        project_id: projectId,
+        paths,
+        out_of_scope_paths: outOfScopePaths,
+        file_count: entries.length,
+        next_offset: end < entries.length ? end : null,
+      }
+    : {
+        project_id: projectId,
+        paths,
+        file_count: entries.length,
+        next_offset: end < entries.length ? end : null,
+      };
+  return result;
 }
 
 function validateDirectories(
@@ -492,6 +538,7 @@ export async function collectProjects(
           if (previous) {
             req.snapshot_scope = previous.snapshot_scope;
           }
+          const droppedInventory: Record<string, string> = {};
           if (effectiveMode === "snapshot") {
             const explicitScope = getOwn(scopes, source.source_id);
             if (explicitScope) {
@@ -504,6 +551,15 @@ export async function collectProjects(
                 !previous.head ||
                 source.kind === "local_directory")
             ) {
+              const priorInv = previous.target ? previous.baseline : previous.inventory;
+              for (const [p, sha] of Object.entries(priorInv)) {
+                if (
+                  !snapshotScopeAllows(req.snapshot_scope, p) &&
+                  !Object.hasOwn(previous.skipped, p)
+                ) {
+                  setOwn(droppedInventory, p, sha);
+                }
+              }
               previous = rescopeCursor(previous, req.snapshot_scope);
             }
           } else if (Object.hasOwn(scopes, source.source_id)) {
@@ -515,6 +571,34 @@ export async function collectProjects(
               (options.providers && getOwn(options.providers, source.kind)) ||
               providerFor(source.kind);
             const result = await provider.collectSource(req, previous);
+            if (
+              effectiveMode === "snapshot" &&
+              result.cursor.pending.length === 0 &&
+              Object.keys(droppedInventory).length > 0 &&
+              typeof provider.scanPaths === "function"
+            ) {
+              const currentAllPaths = new Set(
+                await provider.scanPaths(req, { includeOutOfScope: true }),
+              );
+              const existingEvPaths = new Set(
+                result.evidence
+                  .map((rec) => rec.source_relative_path)
+                  .filter((p): p is string => Boolean(p)),
+              );
+              for (const droppedPath of Object.keys(droppedInventory).sort(compareCodePoints)) {
+                if (!currentAllPaths.has(droppedPath) && !existingEvPaths.has(droppedPath)) {
+                  const delRev = result.cursor.head ?? `deleted-${droppedInventory[droppedPath]}`;
+                  result.evidence.push(
+                    makeEvidence(req, delRev, droppedPath, "File deleted from source snapshot.", {
+                      origin: "snapshot",
+                    }),
+                  );
+                  if (!result.invalidated_paths.includes(droppedPath)) {
+                    result.invalidated_paths.push(droppedPath);
+                  }
+                }
+              }
+            }
             if (!result.fast_path) {
               allFastPath = false;
             }

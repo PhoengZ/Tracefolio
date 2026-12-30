@@ -29,12 +29,17 @@ export interface SourceUpdate {
   status: string;
   error?: string;
   resume_required?: boolean;
+  scope_drift?: boolean;
+  out_of_scope_dirs?: string[];
+  out_of_scope_path_count?: number;
   [key: string]: unknown;
 }
 
 export interface SourceStatusSummary {
   source_id: string;
   kind: SourceKind;
+  include_paths: string[];
+  exclude_paths: string[];
   snapshot_scope: SnapshotScope | Record<string, never>;
   collection_mode: "commits" | "snapshot";
   head: string | null;
@@ -183,6 +188,8 @@ export async function inspectProject(
       const summary: SourceStatusSummary = {
         source_id: srcRoute.source_id,
         kind: srcRoute.kind,
+        include_paths: [...srcRoute.include_paths],
+        exclude_paths: [...srcRoute.exclude_paths],
         snapshot_scope: cursor
           ? {
               include_dirs: [...cursor.snapshot_scope.include_dirs],
@@ -208,8 +215,10 @@ export async function inspectProject(
     if (checkUpdates) {
       const updates = sourcesSummary.map((s) => s.update!);
       const statuses = new Set(updates.map((item) => item.status));
-      const hasActionableStatus = [...statuses].some(
-        (status) => status !== "unchanged" && status !== "unknown",
+      const hasActionableStatus = updates.some(
+        (item) =>
+          (item.status !== "unchanged" && item.status !== "unknown") ||
+          Boolean(item.scope_drift),
       );
       result.has_updates = hasActionableStatus
         ? true

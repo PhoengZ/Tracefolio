@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -726,4 +727,174 @@ test("MCP server catches unexpected non-TracefolioError safely without leaking i
   assert.equal(logs.length, 1);
   assert.ok(!logs[0].includes("SECRET_INTERNAL_PATH"));
   assert.equal(JSON.parse(logs[0]).error_code, "internal_error");
+});
+
+test("MCP end-to-end migration flow: scope_drift -> include_out_of_scope scan -> source_manage/rescope -> stale work invalidation", async () => {
+  const tmp = makeTempDir("tf-mcp-migration-");
+  try {
+    const tfHome = path.join(tmp, "tf-home");
+    const repo = path.join(tmp, "py-to-ts");
+    fs.mkdirSync(path.join(repo, "src", "py"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src", "py", "server.py"), "def run(): return 'py'\n", "utf8");
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repo,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Dev",
+          GIT_AUTHOR_EMAIL: "dev@example.invalid",
+          GIT_COMMITTER_NAME: "Dev",
+          GIT_COMMITTER_EMAIL: "dev@example.invalid",
+        },
+      });
+    git(["init", "-q"]);
+    git(["add", "."]);
+    git(["commit", "-qm", "initial python"]);
+
+    const app = createTracefolioServer({ home: tfHome });
+
+    // 1. Connect with narrow include_paths and publish initial Python work
+    await app.callTool("source_connect_directory", {
+      path: repo,
+      project_id: "mig-demo",
+      title: "Migration Demo",
+      collection_mode: "snapshot",
+      include_paths: ["src/py/**"],
+    });
+    const col1 = await app.callTool("evidence_collect", { project_ids: ["mig-demo"] });
+    assert.equal((col1.projects as Array<Record<string, unknown>>)[0].new_evidence, 1);
+
+    const pkt1 = await app.callTool("investigation_packet", {
+      action: "create",
+      project_id: "mig-demo",
+      include_payload: true,
+    });
+    const packet1 = pkt1.packet as InvestigationPacket;
+    const pub1 = await app.callTool("proposal_apply", {
+      project_id: "mig-demo",
+      proposal: buildProposalForPacket(packet1, "mcp-server"),
+    });
+    assert.equal(pub1.status, "published");
+
+    // 2. Migrate to TypeScript outside include_paths and delete Python file
+    git(["rm", "-q", "src/py/server.py"]);
+    fs.mkdirSync(path.join(repo, "packages", "ts-mcp", "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, "packages", "ts-mcp", "src", "server.ts"),
+      "export function run(): string { return 'ts'; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(repo, ".env"), "SECRET_TOKEN=xyz\n", "utf8");
+    git(["add", "."]);
+    git(["commit", "-qm", "migrate python to typescript"]);
+
+    // 3. portfolio_status(check_updates=true) flags scope_drift and has_updates=true
+    const status = await app.callTool("portfolio_status", {
+      project_ids: ["mig-demo"],
+      check_updates: true,
+    });
+    const projStatus = (status.projects as Array<Record<string, unknown>>)[0];
+    assert.equal(projStatus.has_updates, true);
+    const srcStatus = (projStatus.sources as Array<Record<string, unknown>>)[0];
+    const upd = srcStatus.update as Record<string, unknown>;
+    assert.equal(upd.scope_drift, true);
+    assert.deepEqual(upd.out_of_scope_dirs, ["packages"]);
+
+    // Guard: include_out_of_scope without scan_only fails cleanly
+    const badScan = await app.callTool("evidence_collect", {
+      project_ids: ["mig-demo"],
+      include_out_of_scope: true,
+    });
+    assert.equal(badScan.error, "invalid_scan_scope");
+
+    // 4. scan_only + include_out_of_scope reveals new TS file while blocking .env
+    const scan = await app.callTool("evidence_collect", {
+      project_ids: ["mig-demo"],
+      scan_only: true,
+      include_out_of_scope: true,
+    });
+    assert.deepEqual((scan.paths as Record<string, string[]>).main, [
+      "packages/ts-mcp/src/server.ts",
+    ]);
+    assert.deepEqual((scan.out_of_scope_paths as Record<string, string[]>).main, [
+      "packages/ts-mcp/src/server.ts",
+    ]);
+
+    // 5. Update include_paths via source_manage to exclude-first ["**"] and collect
+    const managed = await app.callTool("source_manage", {
+      action: "update",
+      project_id: "mig-demo",
+      include_paths: ["**"],
+    });
+    assert.equal(managed.status, "update");
+
+    const col2 = await app.callTool("evidence_collect", { project_ids: ["mig-demo"] });
+    const projCol2 = (col2.projects as Array<Record<string, unknown>>)[0];
+    assert.equal(projCol2.needs_analysis, true);
+
+    // 6. Verify old Python work is invalidated and passed into prior_works of next packet
+    const statusAfter = await app.callTool("portfolio_status", { project_ids: ["mig-demo"] });
+    const projAfter = (statusAfter.projects as Array<Record<string, unknown>>)[0];
+    assert.deepEqual(projAfter.invalidated_work_ids, ["mcp-server"]);
+
+    // 7. Also verify rescope deletion invalidation when switching include_dirs on a second project
+    const repo2 = path.join(tmp, "rescope-demo");
+    fs.mkdirSync(path.join(repo2, "src", "old_py"), { recursive: true });
+    fs.writeFileSync(path.join(repo2, "src", "old_py", "legacy.py"), "x = 1\n", "utf8");
+    const git2 = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repo2,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Dev",
+          GIT_AUTHOR_EMAIL: "dev@example.invalid",
+          GIT_COMMITTER_NAME: "Dev",
+          GIT_COMMITTER_EMAIL: "dev@example.invalid",
+        },
+      });
+    git2(["init", "-q"]);
+    git2(["add", "."]);
+    git2(["commit", "-qm", "init"]);
+
+    await app.callTool("source_connect_directory", {
+      path: repo2,
+      project_id: "rescope-demo",
+      title: "Rescope Demo",
+      collection_mode: "snapshot",
+    });
+    await app.callTool("evidence_collect", {
+      project_ids: ["rescope-demo"],
+      include_dirs: { main: ["src/old_py"] },
+    });
+    const rPkt = await app.callTool("investigation_packet", {
+      action: "create",
+      project_id: "rescope-demo",
+      include_payload: true,
+    });
+    const rPacket = rPkt.packet as InvestigationPacket;
+    const rPub = await app.callTool("proposal_apply", {
+      project_id: "rescope-demo",
+      proposal: buildProposalForPacket(rPacket, "legacy-work"),
+    });
+    assert.equal(rPub.status, "published");
+
+    // Delete src/old_py/legacy.py and add packages/new_ts/app.ts, then switch include_dirs in one step
+    git2(["rm", "-q", "src/old_py/legacy.py"]);
+    fs.mkdirSync(path.join(repo2, "packages", "new_ts"), { recursive: true });
+    fs.writeFileSync(path.join(repo2, "packages", "new_ts", "app.ts"), "export const x = 2;\n", "utf8");
+    git2(["add", "."]);
+    git2(["commit", "-qm", "replace with ts"]);
+
+    await app.callTool("evidence_collect", {
+      project_ids: ["rescope-demo"],
+      include_dirs: { main: ["packages/new_ts"] },
+    });
+    const rStatus = await app.callTool("portfolio_status", { project_ids: ["rescope-demo"] });
+    const rProj = (rStatus.projects as Array<Record<string, unknown>>)[0];
+    assert.deepEqual(rProj.invalidated_work_ids, ["legacy-work"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

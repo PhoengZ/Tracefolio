@@ -12,7 +12,13 @@ import {
   type SourceCursor,
 } from "../contracts/evidence.js";
 import type { Limits, SourceRoute } from "../contracts/routes.js";
-import { matchGlob, pathAllowed, sanitizeText, type PrivacyPolicy } from "../privacy.js";
+import {
+  mandatoryAllowed,
+  matchGlob,
+  pathAllowed,
+  sanitizeText,
+  type PrivacyPolicy,
+} from "../privacy.js";
 
 const CODE_SUFFIXES = new Set([
   ".py",
@@ -94,6 +100,187 @@ export function snapshotPathAllowed(request: SourceRequest, filePath: string): b
   );
 }
 
+/**
+ * Layer-0 privacy/security gate only: enforces mandatory exclusions and path
+ * sanitization while bypassing source.include_paths/exclude_paths and
+ * snapshot_scope allow/exclude directory filters.
+ */
+export function unscopedPrivacyAllowed(request: SourceRequest, filePath: string): boolean {
+  return mandatoryAllowed(filePath) && sanitizeText(filePath, request.policy).text === filePath;
+}
+
+export function hasAllowlistScope(request: SourceRequest): boolean {
+  const sourceRestricted = !request.source.include_paths.some((p) => p === "**" || p === "*");
+  const snapshotRestricted =
+    isFullSnapshot(request) && request.snapshot_scope.include_dirs.length > 0;
+  return sourceRestricted || snapshotRestricted;
+}
+
+export function explicitlyExcluded(request: SourceRequest, filePath: string): boolean {
+  if (request.source.exclude_paths.some((p) => matchGlob(filePath, p))) {
+    return true;
+  }
+  if (isFullSnapshot(request) && request.snapshot_scope.exclude_dirs.length > 0) {
+    const parents = filePath.split("/").slice(0, -1);
+    for (let i = 1; i <= parents.length; i++) {
+      const dir = parents.slice(0, i).join("/");
+      if (request.snapshot_scope.exclude_dirs.includes(dir)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function addParentPrefixes(target: Set<string>, dirPath: string): void {
+  const parts = dirPath.split("/").filter(Boolean);
+  for (let i = 1; i <= parts.length; i++) {
+    target.add(parts.slice(0, i).join("/"));
+  }
+}
+
+function collectAllowlistAncestors(
+  request: SourceRequest,
+  inScopePaths: readonly string[],
+): Set<string> {
+  const ancestors = new Set<string>();
+  for (const p of inScopePaths) {
+    const parents = p.split("/").slice(0, -1);
+    for (let i = 1; i <= parents.length; i++) {
+      ancestors.add(parents.slice(0, i).join("/"));
+    }
+  }
+  if (isFullSnapshot(request)) {
+    for (const dir of request.snapshot_scope.include_dirs) {
+      addParentPrefixes(ancestors, dir);
+    }
+  }
+  for (const pattern of request.source.include_paths) {
+    const clean = pattern.replace(/\/+$/, "");
+    const segments = clean.split("/").filter(Boolean);
+    const literalPrefix: string[] = [];
+    let sawWildcard = false;
+    for (const seg of segments) {
+      if (/[*?[\]]/.test(seg)) {
+        sawWildcard = true;
+        break;
+      }
+      literalPrefix.push(seg);
+    }
+    // If there was no wildcard, the final segment may be a file (e.g. "src/app.py" or "README.md");
+    // keep only its parent directories unless there is a single segment without extension.
+    const dirSegments = sawWildcard
+      ? literalPrefix
+      : literalPrefix.length > 1
+        ? literalPrefix.slice(0, -1)
+        : [];
+    if (dirSegments.length > 0) {
+      addParentPrefixes(ancestors, dirSegments.join("/"));
+    }
+  }
+  return ancestors;
+}
+
+export interface OutOfScopeAnalysis {
+  readonly boundaryDirs: string[];
+  readonly outOfScopeCount: number;
+  readonly inScopeCount: number;
+}
+
+export function computeOutOfScopeBoundaryDirs(
+  allPrivacyPaths: Iterable<string>,
+  request: SourceRequest,
+): OutOfScopeAnalysis {
+  const inScope: string[] = [];
+  const outOfScope: string[] = [];
+  for (const p of allPrivacyPaths) {
+    if (snapshotPathAllowed(request, p)) {
+      inScope.push(p);
+    } else if (!explicitlyExcluded(request, p)) {
+      outOfScope.push(p);
+    }
+  }
+  if (outOfScope.length === 0) {
+    return { boundaryDirs: [], outOfScopeCount: 0, inScopeCount: inScope.length };
+  }
+  const allowlistAncestors = collectAllowlistAncestors(request, inScope);
+  const boundaries = new Set<string>();
+  for (const p of outOfScope) {
+    const parents = p.split("/").slice(0, -1);
+    if (parents.length === 0) {
+      boundaries.add("(root)");
+      continue;
+    }
+    let chosen: string | null = null;
+    for (let i = 1; i <= parents.length; i++) {
+      const prefix = parents.slice(0, i).join("/");
+      if (!allowlistAncestors.has(prefix)) {
+        chosen = prefix;
+        break;
+      }
+    }
+    boundaries.add(chosen ?? parents.join("/"));
+  }
+  return {
+    boundaryDirs: [...boundaries].sort(compareCodePoints),
+    outOfScopeCount: outOfScope.length,
+    inScopeCount: inScope.length,
+  };
+}
+
+export interface ScopeDriftSummary {
+  readonly scope_drift: boolean;
+  readonly out_of_scope_dirs: string[];
+  readonly out_of_scope_path_count: number;
+  readonly all_out_of_scope_dirs: string[];
+}
+
+export function evaluateScopeDrift(
+  allPrivacyPaths: Iterable<string>,
+  request: SourceRequest,
+  acknowledgedDirs: readonly string[] | null,
+  hadPreviousInventory: boolean,
+): ScopeDriftSummary {
+  if (!hasAllowlistScope(request)) {
+    return {
+      scope_drift: false,
+      out_of_scope_dirs: [],
+      out_of_scope_path_count: 0,
+      all_out_of_scope_dirs: [],
+    };
+  }
+  const analysis = computeOutOfScopeBoundaryDirs(allPrivacyPaths, request);
+  if (analysis.boundaryDirs.length === 0) {
+    return {
+      scope_drift: false,
+      out_of_scope_dirs: [],
+      out_of_scope_path_count: 0,
+      all_out_of_scope_dirs: [],
+    };
+  }
+  const allowlistCollapsed =
+    hadPreviousInventory && analysis.inScopeCount === 0 && analysis.outOfScopeCount > 0;
+  let newDirs: string[];
+  if (acknowledgedDirs === null) {
+    newDirs = analysis.boundaryDirs;
+  } else {
+    const ack = new Set(acknowledgedDirs);
+    newDirs = analysis.boundaryDirs.filter((d) => !ack.has(d));
+  }
+  const scopeDrift = newDirs.length > 0 || allowlistCollapsed;
+  const reportedDirs = newDirs.length > 0 ? newDirs : allowlistCollapsed ? analysis.boundaryDirs : [];
+  return {
+    scope_drift: scopeDrift,
+    out_of_scope_dirs: reportedDirs,
+    out_of_scope_path_count: scopeDrift ? analysis.outOfScopeCount : 0,
+    all_out_of_scope_dirs: analysis.boundaryDirs,
+  };
+}
+
+export interface ScanPathsOptions {
+  readonly includeOutOfScope?: boolean;
+}
+
 export interface ContextRequest {
   source_request: SourceRequest;
   revision: string;
@@ -103,7 +290,7 @@ export interface ContextRequest {
 
 export interface SourceProvider {
   checkUpdates(request: SourceRequest, cursor: SourceCursor): Promise<Record<string, unknown>> | Record<string, unknown>;
-  scanPaths(request: SourceRequest): Promise<string[]> | string[];
+  scanPaths(request: SourceRequest, options?: ScanPathsOptions): Promise<string[]> | string[];
   collectSource(
     request: SourceRequest,
     previous: SourceCursor | null,

@@ -79,6 +79,7 @@ export const SourceCursorSchema = z
     ...artifactFields,
     seen_pulls: z.array(z.number().int()).default([]),
     snapshot_scope: SnapshotScopeSchema.default(() => SnapshotScopeSchema.parse({})),
+    acknowledged_out_of_scope_dirs: z.array(z.string()).nullable().default(null),
     collection_mode: z.enum(["commits", "snapshot"]).nullable().default(null),
     fingerprint: z.string().default(""),
     head: z.string().nullable().default(null),
