@@ -1,5 +1,5 @@
 {
-  "name": "@phoengz/tracefolio-mcp",
+  "name": "@phaolap/tracefolio-mcp",
   "version": "0.3.0",
   "description": "Zero-backend, single-file bundled MCP server for Tracefolio evidence-backed engineering portfolios and 1-page ATS resumes.",
   "license": "MIT",

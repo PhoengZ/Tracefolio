@@ -1,4 +1,4 @@
-name: Publish @phoengz/tracefolio-mcp to npm
+name: Publish @phaolap/tracefolio-mcp to npm
 
 on:
   release:
@@ -37,12 +37,6 @@ jobs:
           cache: "npm"
           cache-dependency-path: "packages/tracefolio-mcp/package-lock.json"
 
-      - name: Ensure npm >= 11.5.1 for Trusted Publishing (OIDC) and provenance
-        shell: bash
-        run: |
-          npm install -g npm@latest
-          npm --version
-
       - name: Install dependencies
         working-directory: packages/tracefolio-mcp
         run: npm ci --no-audit --no-fund
@@ -54,7 +48,7 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            if (pkg.name !== "@phoengz/tracefolio-mcp") {
+            if (pkg.name !== "@phaolap/tracefolio-mcp") {
               console.error("Unexpected package name:", pkg.name);
               process.exit(1);
             }
@@ -116,7 +110,7 @@ jobs:
           TGZ_PATH="$(pwd)/${TGZ_NAME}"
 
           npm install --prefix "${TMP_DIR}" --no-save --ignore-scripts --no-audit --no-fund "${TGZ_PATH}"
-          INSTALLED_BIN="${TMP_DIR}/node_modules/@phoengz/tracefolio-mcp/dist/tracefolio-mcp.mjs"
+          INSTALLED_BIN="${TMP_DIR}/node_modules/@phaolap/tracefolio-mcp/dist/tracefolio-mcp.mjs"
           INSTALLED_BIN="${INSTALLED_BIN}" TGZ_PATH="${TGZ_PATH}" node -e '
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
@@ -140,18 +134,15 @@ jobs:
             console.log("Tarball verified (" + fs.statSync(bin).size + " bytes raw, " + fs.statSync(process.env.TGZ_PATH).size + " bytes tgz, 14 tools, 0 deps).");
           '
 
-      - name: Publish to npm (or dry-run)
+      - name: Upgrade npm for OIDC Trusted Publishing and publish (or dry-run)
         working-directory: packages/tracefolio-mcp
         shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          npm install -g npm@latest
+          npm --version
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN}" != "false" ]; then
             echo "Running npm publish --dry-run..."
             npm publish --dry-run --access public
           else
-            if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-              unset NODE_AUTH_TOKEN
-            fi
             npm publish --provenance --access public
           fi

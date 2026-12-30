@@ -122,7 +122,7 @@ jobs:
           TGZ_PATH="${CWD_NATIVE}/${TGZ_NAME}"
 
           npm install --prefix "${TMP_DIR}" --no-save --ignore-scripts --no-audit --no-fund "${TGZ_PATH}"
-          INSTALLED_BIN="${TMP_DIR}/node_modules/@phoengz/tracefolio-mcp/dist/tracefolio-mcp.mjs"
+          INSTALLED_BIN="${TMP_DIR}/node_modules/@phaolap/tracefolio-mcp/dist/tracefolio-mcp.mjs"
           INSTALLED_BIN="${INSTALLED_BIN}" TGZ_PATH="${TGZ_PATH}" node -e '
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
