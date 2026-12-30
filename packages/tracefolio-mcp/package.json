@@ -1,6 +1,6 @@
 {
   "name": "@phaolap/tracefolio-mcp",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Zero-backend, single-file bundled MCP server for Tracefolio evidence-backed engineering portfolios and 1-page ATS resumes.",
   "license": "MIT",
   "homepage": "https://github.com/PhoengZ/Tracefolio#readme",
