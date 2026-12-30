@@ -41,6 +41,7 @@ jobs:
 
       - name: Verify zero native .node addons
         working-directory: packages/tracefolio-mcp
+        shell: bash
         run: |
           node -e '
             const fs = require("node:fs");
@@ -70,6 +71,7 @@ jobs:
 
       - name: Verify compiled single-file bundle boots over stdio JSON-RPC 2.0
         working-directory: packages/tracefolio-mcp
+        shell: bash
         run: |
           node -e '
             const fs = require("node:fs");
@@ -112,26 +114,38 @@ jobs:
             python -m pytest tests/parity/test_wave2_keyring_parity.py -v --tb=short -W error::pytest.PytestUnraisableExceptionWarning
           '
 
-      - name: Run real OS Keyring parity on macOS (ephemeral Keychain)
+      - name: Setup ephemeral macOS Keychain
         if: runner.os == 'macOS'
         shell: bash
         run: |
           KC_PATH="${RUNNER_TEMP}/tracefolio-ci-$$.keychain-db"
           KC_PASS="ci-ephemeral-pass-$$"
           ORIG_DEFAULT=$(security default-keychain -d user | tr -d ' "')
-          cleanup() {
-            if [ -n "${ORIG_DEFAULT}" ] && [ -f "${ORIG_DEFAULT}" ]; then
-              security default-keychain -d user -s "${ORIG_DEFAULT}" || true
-            fi
-            security delete-keychain "${KC_PATH}" || true
-          }
-          trap cleanup EXIT
+          echo "TF_MACOS_KC_PATH=${KC_PATH}" >> "${GITHUB_ENV}"
+          echo "TF_MACOS_ORIG_DEFAULT=${ORIG_DEFAULT}" >> "${GITHUB_ENV}"
           security create-keychain -p "${KC_PASS}" "${KC_PATH}"
           security set-keychain-settings -lut 1800 "${KC_PATH}"
           security unlock-keychain -p "${KC_PASS}" "${KC_PATH}"
           security list-keychains -d user -s "${KC_PATH}" "${ORIG_DEFAULT}"
           security default-keychain -d user -s "${KC_PATH}"
-          python -m pytest tests/parity/test_wave2_keyring_parity.py -v --tb=short
+
+      - name: Run real OS Keyring parity on macOS (ephemeral Keychain)
+        if: runner.os == 'macOS'
+        shell: bash
+        timeout-minutes: 5
+        run: python -m pytest tests/parity/test_wave2_keyring_parity.py -v --tb=short
+
+      - name: Teardown ephemeral macOS Keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -n "${TF_MACOS_ORIG_DEFAULT:-}" ] && [ -f "${TF_MACOS_ORIG_DEFAULT}" ]; then
+            security list-keychains -d user -s "${TF_MACOS_ORIG_DEFAULT}" || true
+            security default-keychain -d user -s "${TF_MACOS_ORIG_DEFAULT}" || true
+          fi
+          if [ -n "${TF_MACOS_KC_PATH:-}" ]; then
+            security delete-keychain "${TF_MACOS_KC_PATH}" || true
+          fi
 
       - name: Run real OS Keyring parity on Windows (Credential Manager)
         if: runner.os == 'Windows'

@@ -450,7 +450,7 @@ export function createTracefolioServer(
           "proposal.project_id does not match project_id.",
         );
       }
-      if (!proposal.project_id) {
+      if (!Object.hasOwn(proposal, "project_id")) {
         proposal.project_id = projectId;
       }
       const pub = applyProposalData(store, proposal);
@@ -917,9 +917,11 @@ export function createTracefolioServer(
 export async function startStdioServer(
   options: CreateServerOptions = {},
 ): Promise<TracefolioServerHandle> {
+  const logger = createLogger("mcp_server", options.logSink);
   const handle = createTracefolioServer(options);
   const transport = new StdioServerTransport();
   await handle.server.connect(transport);
+  logger.info("server_started");
   return handle;
 }
 

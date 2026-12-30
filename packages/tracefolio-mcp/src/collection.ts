@@ -43,7 +43,7 @@ import {
 
 const logger = createLogger("collection");
 
-const NON_PRINTABLE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u;
+const NON_PRINTABLE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]|(?! )\p{Zs}/u;
 
 export interface ProviderOptions {
   readonly githubClient?: GitHubHttpClient | GitHubTransport | null;
@@ -225,8 +225,14 @@ function validateDirectories(
   values: readonly string[],
   policy: PrivacyPolicy,
 ): string[] {
+  if (!Array.isArray(values)) {
+    throw new TracefolioError("invalid_snapshot_directory");
+  }
   const paths = new Set<string>();
   for (const raw of values) {
+    if (typeof raw !== "string") {
+      throw new TracefolioError("invalid_snapshot_directory");
+    }
     const dir = raw.endsWith("/") ? raw.slice(0, -1) : raw;
     if (
       safeRelative(dir) !== dir ||
@@ -778,5 +784,9 @@ export async function collectProjects(
     }
   }
 
-  return new CollectionReport(reports);
+  const report = new CollectionReport(reports);
+  logger.info(
+    `collect_projects_completed:projects=${reports.length},partial=${report.partial}`,
+  );
+  return report;
 }
