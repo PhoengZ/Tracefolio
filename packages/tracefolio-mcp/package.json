@@ -1,31 +1,54 @@
 {
-  "name": "tracefolio-mcp",
-  "version": "0.3.0-alpha.0",
+  "name": "@phoengz/tracefolio-mcp",
+  "version": "0.3.0",
+  "description": "Zero-backend, single-file bundled MCP server for Tracefolio evidence-backed engineering portfolios and 1-page ATS resumes.",
+  "license": "MIT",
+  "homepage": "https://github.com/PhoengZ/Tracefolio#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PhoengZ/Tracefolio.git",
+    "directory": "packages/tracefolio-mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/PhoengZ/Tracefolio/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "tracefolio",
+    "portfolio",
+    "resume",
+    "github-oauth",
+    "ai-agent"
+  ],
   "type": "module",
   "bin": {
     "tracefolio-mcp": "./dist/tracefolio-mcp.mjs"
   },
   "files": [
-    "dist/tracefolio-mcp.mjs"
+    "dist/tracefolio-mcp.mjs",
+    "README.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test --import tsx tests/*.test.ts",
-    "build": "node esbuild.config.mjs"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.27.0",
-    "unpdf": "^3.1.1",
-    "yaml": "^2.7.0",
-    "zod": "^3.24.0"
+    "build": "node esbuild.config.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.0",
     "@types/node": "^22.13.0",
     "esbuild": "^0.25.0",
     "tsx": "^4.19.0",
-    "typescript": "^5.7.0"
+    "typescript": "^5.7.0",
+    "unpdf": "^3.1.1",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.0"
   }
 }

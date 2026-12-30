@@ -82,16 +82,53 @@ jobs:
           npm test
           npm run build
 
-      - name: Verify compiled single-file bundle boots over stdio JSON-RPC 2.0
+      - name: Verify compiled single-file bundle and npm tarball boot over stdio JSON-RPC 2.0
         working-directory: packages/tracefolio-mcp
         shell: bash
         run: |
-          node -e '
+          set -euo pipefail
+          TMP_DIR=$(node -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path");process.stdout.write(fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),"tf-pack-")).replace(/\\/g,"/"))')
+          TGZ_PATH=""
+          cleanup() {
+            rm -rf "${TMP_DIR}"
+            if [ -n "${TGZ_PATH}" ] && [ -f "${TGZ_PATH}" ]; then
+              rm -f "${TGZ_PATH}"
+            fi
+          }
+          trap cleanup EXIT
+
+          PACK_JSON=$(npm pack --json)
+          TGZ_NAME=$(PACK_JSON="${PACK_JSON}" node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+              console.error("Bundled package must have 0 runtime dependencies:", pkg.dependencies);
+              process.exit(1);
+            }
+            if (pkg.optionalDependencies && Object.keys(pkg.optionalDependencies).length > 0) {
+              console.error("Bundled package must have 0 optionalDependencies:", pkg.optionalDependencies);
+              process.exit(1);
+            }
+            const packed = JSON.parse(process.env.PACK_JSON)[0];
+            const expected = ["README.md", "dist/tracefolio-mcp.mjs", "package.json"].sort();
+            const actual = packed.files.map((f) => f.path).sort();
+            if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+              console.error("Unexpected tarball files:", actual, "expected:", expected);
+              process.exit(1);
+            }
+            process.stdout.write(packed.filename);
+          ')
+          CWD_NATIVE=$(node -e 'process.stdout.write(process.cwd().replace(/\\/g,"/"))')
+          TGZ_PATH="${CWD_NATIVE}/${TGZ_NAME}"
+
+          npm install --prefix "${TMP_DIR}" --no-save --ignore-scripts --no-audit --no-fund "${TGZ_PATH}"
+          INSTALLED_BIN="${TMP_DIR}/node_modules/@phoengz/tracefolio-mcp/dist/tracefolio-mcp.mjs"
+          INSTALLED_BIN="${INSTALLED_BIN}" TGZ_PATH="${TGZ_PATH}" node -e '
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
-            const bundle = "dist/tracefolio-mcp.mjs";
-            if (!fs.existsSync(bundle)) {
-              console.error("Missing bundle:", bundle);
+            const bin = process.env.INSTALLED_BIN;
+            if (!fs.existsSync(bin)) {
+              console.error("Missing installed bundle:", bin);
               process.exit(1);
             }
             const input = [
@@ -99,14 +136,14 @@ jobs:
               JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
               JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
             ].join("\n") + "\n";
-            const out = execFileSync(process.execPath, [bundle], { input, encoding: "utf8", timeout: 15000 });
+            const out = execFileSync(process.execPath, [bin], { input, encoding: "utf8", timeout: 15000 });
             const frames = out.trim().split(/\r?\n/).map((line) => JSON.parse(line));
             const listFrame = frames.find((f) => f.id === 2);
             if (!listFrame || !listFrame.result || listFrame.result.tools.length !== 14) {
               console.error("Unexpected tools/list response:", out);
               process.exit(1);
             }
-            console.log("Bundle verified (" + fs.statSync(bundle).size + " bytes, 14 tools).");
+            console.log("Bundle & tarball verified (" + fs.statSync(bin).size + " bytes raw, " + fs.statSync(process.env.TGZ_PATH).size + " bytes tgz, 14 tools, 0 deps).");
           '
 
       - name: Lint Python with ruff
