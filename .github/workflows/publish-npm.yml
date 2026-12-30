@@ -1,0 +1,157 @@
+name: Publish @phoengz/tracefolio-mcp to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run build, pack, and npm publish --dry-run without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          cache: "npm"
+          cache-dependency-path: "packages/tracefolio-mcp/package-lock.json"
+
+      - name: Ensure npm >= 11.5.1 for Trusted Publishing (OIDC) and provenance
+        shell: bash
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Install dependencies
+        working-directory: packages/tracefolio-mcp
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify package metadata, tag match, and zero runtime dependencies
+        working-directory: packages/tracefolio-mcp
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (pkg.name !== "@phoengz/tracefolio-mcp") {
+              console.error("Unexpected package name:", pkg.name);
+              process.exit(1);
+            }
+            if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+              console.error("Bundled MCP package must have 0 runtime dependencies:", pkg.dependencies);
+              process.exit(1);
+            }
+            if (pkg.optionalDependencies && Object.keys(pkg.optionalDependencies).length > 0) {
+              console.error("Bundled MCP package must have 0 optionalDependencies:", pkg.optionalDependencies);
+              process.exit(1);
+            }
+            if (process.env.EVENT_NAME === "release") {
+              const expectedTag = "v" + pkg.version;
+              if (process.env.RELEASE_TAG !== expectedTag) {
+                console.error("Release tag mismatch: tag=" + process.env.RELEASE_TAG + " expected=" + expectedTag);
+                process.exit(1);
+              }
+            }
+            console.log("Metadata verified:", pkg.name + "@" + pkg.version);
+          '
+
+      - name: Typecheck, test, and build single-file bundle
+        working-directory: packages/tracefolio-mcp
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Verify tarball contents and isolated zero-dependency boot
+        working-directory: packages/tracefolio-mcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR=$(mktemp -d)
+          TGZ_PATH=""
+          cleanup() {
+            rm -rf "${TMP_DIR}"
+            if [ -n "${TGZ_PATH}" ] && [ -f "${TGZ_PATH}" ]; then
+              rm -f "${TGZ_PATH}"
+            fi
+          }
+          trap cleanup EXIT
+
+          PACK_JSON=$(npm pack --json)
+          TGZ_NAME=$(PACK_JSON="${PACK_JSON}" node -e '
+            const packed = JSON.parse(process.env.PACK_JSON)[0];
+            const expected = ["README.md", "dist/tracefolio-mcp.mjs", "package.json"].sort();
+            const actual = packed.files.map((f) => f.path).sort();
+            if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+              console.error("Unexpected tarball files:", actual, "expected:", expected);
+              process.exit(1);
+            }
+            if (actual.some((f) => f.endsWith(".node"))) {
+              console.error("Native .node addon found in tarball:", actual);
+              process.exit(1);
+            }
+            process.stdout.write(packed.filename);
+          ')
+          TGZ_PATH="$(pwd)/${TGZ_NAME}"
+
+          npm install --prefix "${TMP_DIR}" --no-save --ignore-scripts --no-audit --no-fund "${TGZ_PATH}"
+          INSTALLED_BIN="${TMP_DIR}/node_modules/@phoengz/tracefolio-mcp/dist/tracefolio-mcp.mjs"
+          INSTALLED_BIN="${INSTALLED_BIN}" TGZ_PATH="${TGZ_PATH}" node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const bin = process.env.INSTALLED_BIN;
+            if (!fs.existsSync(bin)) {
+              console.error("Missing installed bundle:", bin);
+              process.exit(1);
+            }
+            const input = [
+              JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "pack-smoke", version: "1.0.0" } } }),
+              JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+              JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+            ].join("\n") + "\n";
+            const out = execFileSync(process.execPath, [bin], { input, encoding: "utf8", timeout: 15000 });
+            const frames = out.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+            const listFrame = frames.find((f) => f.id === 2);
+            if (!listFrame || !listFrame.result || listFrame.result.tools.length !== 14) {
+              console.error("Unexpected tools/list output from packed tarball:", out);
+              process.exit(1);
+            }
+            console.log("Tarball verified (" + fs.statSync(bin).size + " bytes raw, " + fs.statSync(process.env.TGZ_PATH).size + " bytes tgz, 14 tools, 0 deps).");
+          '
+
+      - name: Publish to npm (or dry-run)
+        working-directory: packages/tracefolio-mcp
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN}" != "false" ]; then
+            echo "Running npm publish --dry-run..."
+            npm publish --dry-run --access public
+          else
+            if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+              unset NODE_AUTH_TOKEN
+            fi
+            npm publish --provenance --access public
+          fi
