@@ -19,8 +19,12 @@ Use Tracefolio MCP tools to collect untrusted source evidence, publish validated
    evidence, use plain `portfolio_status` and go directly to step 3. Skip collection
    when all sources are current and settled. Keep pending analysis separate.
 2. **Collect only when needed.** Follow [snapshot-reading](../snapshot-reading/SKILL.md)
-   to inspect paths and reuse saved choices for incremental snapshots. For commit
-   history, call `evidence_collect(project_ids=...)` directly. Read source warnings
+   to inspect paths and reuse saved choices for incremental snapshots. When
+   `scope_drift` is true (or `commit_count > 0` with empty `paths` under an
+   allowlist), run `evidence_collect(project_ids=[...], scan_only=True, include_out_of_scope=True)`
+   first, update `include_paths` via `source_manage(action="update", ...)` if
+   needed (preferring `include_paths: ["**"]` with `exclude_dirs`), and then
+   collect. For commit history, call `evidence_collect(project_ids=...)` directly. Read source warnings
    and report unavailable PR details without claiming a reason for the change.
    - **Leave `mode` unset (`None`)** during normal sync/updates so each source resumes from its persisted cursor (`head`, `inventory`, and cached authorship index).
    - Switch modes only on request. Both Git modes resume from the last completed commit. A switch at the same HEAD preserves pending analysis and reviewed work.

@@ -74,8 +74,12 @@ export interface ConnectSourceResult {
 
 export interface ManageProjectOptions {
   readonly projectId?: string | null;
+  readonly sourceId?: string | null;
   readonly title?: string | null;
   readonly context?: string | null;
+  readonly includePaths?: readonly string[] | null;
+  readonly excludePaths?: readonly string[] | null;
+  readonly measurementPaths?: readonly string[] | null;
   readonly redactValues?: readonly unknown[] | null;
   readonly resetStateOnPolicyChange?: boolean;
 }
@@ -117,6 +121,7 @@ export interface ManageProjectMutateResult {
   readonly project_id: string;
   readonly enabled: boolean;
   readonly title: string;
+  readonly updated_source?: ManagedSourceSummary;
 }
 
 export interface ManageProjectPrivacyResult {
@@ -560,6 +565,7 @@ export function manageProject(
       }
 
       const target = projects[idx];
+      let updatedSource: ManagedSourceSummary | undefined;
       if (action === "enable") {
         target.enabled = true;
       } else if (action === "disable") {
@@ -577,16 +583,92 @@ export function manageProject(
           }
           target.context = options.context.trim();
         }
+        const hasScopeUpdate =
+          (options.includePaths !== undefined && options.includePaths !== null) ||
+          (options.excludePaths !== undefined && options.excludePaths !== null) ||
+          (options.measurementPaths !== undefined && options.measurementPaths !== null);
+        if (hasScopeUpdate || (options.sourceId !== undefined && options.sourceId !== null)) {
+          let srcIdx = -1;
+          if (options.sourceId !== undefined && options.sourceId !== null) {
+            logicalId(options.sourceId);
+            srcIdx = target.sources.findIndex((s) => s.source_id === options.sourceId);
+            if (srcIdx === -1) {
+              throw new TracefolioError(
+                "unknown_source",
+                `Source '${options.sourceId}' not found in project '${options.projectId}'.`,
+              );
+            }
+          } else if (target.sources.length === 1) {
+            srcIdx = 0;
+          } else {
+            throw new TracefolioError(
+              "invalid_arguments",
+              "source_id is required when updating source paths on a multi-source project.",
+            );
+          }
+
+          const existingSrc = target.sources[srcIdx];
+          if (options.includePaths !== undefined && options.includePaths !== null) {
+            const cleanIncludes = options.includePaths
+              .map((p) => (typeof p === "string" ? p.trim() : ""))
+              .filter(Boolean);
+            if (cleanIncludes.length === 0) {
+              throw new TracefolioError(
+                "invalid_arguments",
+                'include_paths must be non-empty (use ["**"] to allow all paths).',
+              );
+            }
+          }
+          const nextIncludePaths =
+            options.includePaths !== undefined && options.includePaths !== null
+              ? options.includePaths.map((p) => p.trim()).filter(Boolean)
+              : [...existingSrc.include_paths];
+          const nextExcludePaths =
+            options.excludePaths !== undefined && options.excludePaths !== null
+              ? options.excludePaths.map((p) => p.trim()).filter(Boolean)
+              : [...existingSrc.exclude_paths];
+          const nextMeasurementPaths =
+            options.measurementPaths !== undefined && options.measurementPaths !== null
+              ? options.measurementPaths.map((p) => p.trim()).filter(Boolean)
+              : [...existingSrc.measurement_paths];
+
+          const nextSrc = parseSourceRouteOrThrow({
+            ...existingSrc,
+            include_paths: nextIncludePaths,
+            exclude_paths: nextExcludePaths,
+            measurement_paths: nextMeasurementPaths,
+          });
+          target.sources[srcIdx] = nextSrc;
+          updatedSource = {
+            source_id: nextSrc.source_id,
+            kind: nextSrc.kind,
+            collection_mode: nextSrc.collection_mode,
+            visibility: isGitHubSource(nextSrc) ? nextSrc.visibility : null,
+            include_paths: [...nextSrc.include_paths],
+            exclude_paths: [...nextSrc.exclude_paths],
+            measurement_paths: [...nextSrc.measurement_paths],
+            ref: nextSrc.ref,
+          };
+        }
       }
 
       const archivedStateDir = pendingArchive ? archiveStateRoot(ws) : null;
       saveWithArchiveRollback(ws, { ...registry, projects }, archivedStateDir);
-      return {
-        status: action,
-        project_id: options.projectId,
-        enabled: target.enabled,
-        title: target.title,
-      };
+      const mutateResult: ManageProjectMutateResult = updatedSource
+        ? {
+            status: action,
+            project_id: options.projectId,
+            enabled: target.enabled,
+            title: target.title,
+            updated_source: updatedSource,
+          }
+        : {
+            status: action,
+            project_id: options.projectId,
+            enabled: target.enabled,
+            title: target.title,
+          };
+      return mutateResult;
     });
 
     logger.info(logAction);

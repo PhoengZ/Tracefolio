@@ -310,8 +310,12 @@ export function createTracefolioServer(
       const ws = openWs(action === "list");
       const result = manageProject(ws, action, {
         projectId: asOptionalString(args.project_id),
+        sourceId: asOptionalString(args.source_id),
         title: asOptionalString(args.title),
         context: asOptionalString(args.context),
+        includePaths: asOptionalStringArray(args.include_paths),
+        excludePaths: asOptionalStringArray(args.exclude_paths),
+        measurementPaths: asOptionalStringArray(args.measurement_paths),
         redactValues: Array.isArray(args.redact_values) ? args.redact_values : null,
         resetStateOnPolicyChange: asBoolean(args.reset_state_on_policy_change, false),
       });
@@ -342,11 +346,15 @@ export function createTracefolioServer(
       const projectIds = asOptionalStringArray(args.project_ids);
       const mode = asOptionalString(args.mode) as CollectionMode | null;
       const scanOnly = asBoolean(args.scan_only, false);
+      const includeOutOfScope = asBoolean(args.include_out_of_scope, false);
       const offset = asInt(args.offset, 0);
       const includeDirs = asOptionalDirMap(args.include_dirs);
       const excludeDirs = asOptionalDirMap(args.exclude_dirs);
 
       if (scanOnly && (mode === "commits" || includeDirs !== null || excludeDirs !== null)) {
+        throw new TracefolioError("invalid_scan_scope");
+      }
+      if (!scanOnly && includeOutOfScope) {
         throw new TracefolioError("invalid_scan_scope");
       }
       if (!scanOnly && offset !== 0) {
@@ -360,7 +368,11 @@ export function createTracefolioServer(
       const providers = resolvedProviders();
 
       if (scanOnly) {
-        const scanned = await scanSnapshot(config, targetIds, { providers, offset });
+        const scanned = await scanSnapshot(config, targetIds, {
+          providers,
+          offset,
+          includeOutOfScope,
+        });
         return { ...scanned };
       }
 
@@ -760,12 +772,16 @@ export function createTracefolioServer(
 
   registerJsonTool(
     "source_manage",
-    "List, enable, disable, update metadata/redactions, or remove configured projects in ~/.tracefolio/workspace.json.",
+    "List, enable, disable, update metadata/source path scopes/redactions, or remove configured projects in ~/.tracefolio/workspace.json.",
     {
       action: z.enum(["list", "enable", "disable", "update", "remove"]),
       project_id: z.string().nullable().optional(),
+      source_id: z.string().nullable().optional(),
       title: z.string().nullable().optional(),
       context: z.string().nullable().optional(),
+      include_paths: z.array(z.string()).nullable().optional(),
+      exclude_paths: z.array(z.string()).nullable().optional(),
+      measurement_paths: z.array(z.string()).nullable().optional(),
       redact_values: z.array(z.string()).nullable().optional(),
       reset_state_on_policy_change: z.boolean().optional(),
     },
@@ -786,7 +802,9 @@ export function createTracefolioServer(
   registerJsonTool(
     "evidence_collect",
     "For snapshot sync, first use scan_only=True with one project to list eligible relative " +
-      "paths without file contents or state changes. Follow next_offset with offset until null. " +
+      "paths without file contents or state changes. Set include_out_of_scope=True with scan_only=True " +
+      "to also inspect paths currently hidden by include_paths/exclude_paths or snapshot_scope (mandatory privacy exclusions still apply). " +
+      "Follow next_offset with offset until null. " +
       'Then pass include_dirs and/or exclude_dirs keyed by source_id for one project, e.g. ' +
       'exclude_dirs={"main":["lib","tools/cache"]}. Literal root-relative directories only. ' +
       "Each supplied source replaces its saved snapshot selection. Empty lists reset it. " +
@@ -797,6 +815,7 @@ export function createTracefolioServer(
       project_ids: z.array(z.string()).nullable().optional(),
       mode: z.enum(["commits", "snapshot"]).nullable().optional(),
       scan_only: z.boolean().optional(),
+      include_out_of_scope: z.boolean().optional(),
       offset: z.number().int().optional(),
       include_dirs: z.record(z.string(), z.array(z.string())).nullable().optional(),
       exclude_dirs: z.record(z.string(), z.array(z.string())).nullable().optional(),

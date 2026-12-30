@@ -654,3 +654,70 @@ test("workspace_ops writes zero stdout and leaks no raw paths, emails, or secret
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("manageProject update modifies source include_paths, exclude_paths, and measurement_paths safely", () => {
+  const dir = makeTempDir("tf-ws-scope-update-");
+  try {
+    const ws = Workspace.open(path.join(dir, "tf-home"));
+    const dirA = path.join(dir, "repo-a");
+    const dirB = path.join(dir, "repo-b");
+    fs.mkdirSync(dirA);
+    fs.mkdirSync(dirB);
+
+    connectDirectory(ws, {
+      path: dirA,
+      projectId: "demo",
+      title: "Demo",
+      includePaths: ["src/py/**"],
+    });
+
+    // Single-source project auto-resolves source without explicit sourceId
+    const res = manageProject(ws, "update", {
+      projectId: "demo",
+      includePaths: ["**"],
+      excludePaths: ["legacy/**"],
+      measurementPaths: ["benchmarks/**"],
+    });
+    assert.equal(res.status, "update");
+    assert.deepEqual(res.updated_source?.include_paths, ["**"]);
+    assert.deepEqual(res.updated_source?.exclude_paths, ["legacy/**"]);
+    assert.deepEqual(res.updated_source?.measurement_paths, ["benchmarks/**"]);
+    assert.deepEqual(ws.load().projects[0].sources[0].include_paths, ["**"]);
+
+    // Reject empty includePaths
+    assert.throws(
+      () => manageProject(ws, "update", { projectId: "demo", includePaths: [] }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "invalid_arguments",
+    );
+
+    // Multi-source project requires explicit sourceId
+    connectDirectory(ws, {
+      path: dirB,
+      projectId: "demo",
+      title: "Demo",
+      sourceId: "extra",
+    });
+    assert.throws(
+      () => manageProject(ws, "update", { projectId: "demo", includePaths: ["packages/**"] }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "invalid_arguments",
+    );
+    assert.throws(
+      () =>
+        manageProject(ws, "update", {
+          projectId: "demo",
+          sourceId: "missing",
+          includePaths: ["packages/**"],
+        }),
+      (err: unknown) => err instanceof TracefolioError && err.code === "unknown_source",
+    );
+    const updatedExtra = manageProject(ws, "update", {
+      projectId: "demo",
+      sourceId: "extra",
+      includePaths: ["packages/**"],
+    });
+    assert.equal(updatedExtra.updated_source?.source_id, "extra");
+    assert.deepEqual(updatedExtra.updated_source?.include_paths, ["packages/**"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

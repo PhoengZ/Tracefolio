@@ -1038,3 +1038,65 @@ test("emits zero-PII structured WARN/INFO logs to stderr at operational boundari
     ),
   );
 });
+
+test("detects scope_drift across migrations outside include_paths/include_dirs with anti-nagging and privacy guard", async (t) => {
+  const repo = createRepo(t);
+  commitFile(repo, "def old_py(): return 1\n", "add python impl", "src/py/app.py");
+  const provider = new LocalGitProvider();
+
+  // Case 1: narrow include_paths allowlist
+  const pyReq = makeRequest(repo, {
+    collectionMode: "snapshot",
+    includePaths: ["src/py/**"],
+  });
+  const first = await provider.collectSource(pyReq, null);
+  assert.deepEqual(first.cursor.acknowledged_out_of_scope_dirs, ["(root)"]);
+
+  // Major migration: delete src/py/app.py, create packages/mcp-ts/src/server.ts and secret .env
+  testGit(repo, ["rm", "-q", "src/py/app.py"]);
+  commitFile(repo, "export const ok = true;\n", "migrate to ts", "packages/mcp-ts/src/server.ts");
+  commitFile(repo, "SECRET=123\n", "add env", ".env");
+
+  const driftUpdate = await provider.checkUpdates(pyReq, first.cursor);
+  assert.equal(driftUpdate.status, "changed");
+  assert.equal(driftUpdate.scope_drift, true);
+  assert.deepEqual(driftUpdate.out_of_scope_dirs, ["packages"]);
+  assert.ok(Number(driftUpdate.out_of_scope_path_count) >= 1);
+
+  // scanPaths with includeOutOfScope sees new TS file while blocking .env
+  const unscoped = await provider.scanPaths(pyReq, { includeOutOfScope: true });
+  assert.ok(unscoped.includes("packages/mcp-ts/src/server.ts"));
+  assert.ok(!unscoped.includes(".env"));
+
+  // Legacy cursor (acknowledged_out_of_scope_dirs: null) at SAME HEAD still triggers drift recovery
+  const headNow = testGit(repo, ["rev-parse", "HEAD"]);
+  const legacyDrift = await provider.checkUpdates(
+    pyReq,
+    SourceCursorSchema.parse({ head: headNow, acknowledged_out_of_scope_dirs: null }),
+  );
+  assert.equal(legacyDrift.status, "unchanged");
+  assert.equal(legacyDrift.scope_drift, true);
+  assert.deepEqual(legacyDrift.out_of_scope_dirs, ["(root)", "packages"]);
+
+  // Anti-nagging: once packages is acknowledged (and in-scope still has files), edits inside packages/ do not re-trigger drift
+  commitFile(repo, "def still_here(): return 2\n", "keep py", "src/py/keep.py");
+  const afterAck = await provider.collectSource(pyReq, first.cursor);
+  assert.ok(afterAck.cursor.acknowledged_out_of_scope_dirs?.includes("packages"));
+  commitFile(repo, "export const more = 2;\n", "more ts under packages", "packages/mcp-ts/src/more.ts");
+  const quietUpdate = await provider.checkUpdates(pyReq, afterAck.cursor);
+  assert.equal(quietUpdate.scope_drift, undefined);
+
+  // Case 2: Exclude-first (include_paths: ["**"], exclude_dirs: ["vendor"]) captures new dirs automatically and silences excluded dirs
+  commitFile(repo, "vendor_code = 1\n", "add vendor", "vendor/lib.py");
+  const excludeFirstReq = makeRequest(repo, {
+    collectionMode: "snapshot",
+    includePaths: ["**"],
+    snapshotScope: SnapshotScopeSchema.parse({ exclude_dirs: ["vendor"] }),
+  });
+  const efFirst = await provider.collectSource(excludeFirstReq, null);
+  assert.deepEqual(efFirst.cursor.acknowledged_out_of_scope_dirs, []);
+  commitFile(repo, "vendor_code = 2\n", "edit vendor", "vendor/sub/lib2.py");
+  const efVendorOnly = await provider.checkUpdates(excludeFirstReq, efFirst.cursor);
+  assert.equal(efVendorOnly.scope_drift, undefined);
+  assert.deepEqual(efVendorOnly.paths, []);
+});

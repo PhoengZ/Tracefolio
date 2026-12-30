@@ -34,13 +34,18 @@ import {
   safeRelative,
 } from "../privacy.js";
 import {
+  computeOutOfScopeBoundaryDirs,
+  evaluateScopeDrift,
+  hasAllowlistScope,
   isFullSnapshot,
   isPermanentContentError,
   makeCoverage,
   makeEvidence,
   snapshotPathAllowed,
+  unscopedPrivacyAllowed,
   type ContextRequest,
   type MakeEvidenceOptions,
+  type ScanPathsOptions,
   type SourceProvider,
   type SourceRequest,
 } from "./base.js";
@@ -326,16 +331,32 @@ export class LocalDirectoryProvider implements SourceProvider {
     logger.info(
       `check_updates_completed:status=${status},files=${paths.length},changed=${changed.length},truncated=${truncated}`,
     );
-    return {
+    const result: Record<string, unknown> = {
       status,
       method: "mtime_size",
       paths: changed.slice(0, CHECK_UPDATES_PATH_LIMIT),
       path_count: changed.length,
       truncated,
     };
+    if (hasAllowlistScope(req)) {
+      const allPrivacyPaths = this.scanPaths(req, { includeOutOfScope: true });
+      const drift = evaluateScopeDrift(
+        allPrivacyPaths,
+        req,
+        cursor.acknowledged_out_of_scope_dirs,
+        Object.keys(cursor.inventory).length > 0,
+      );
+      if (drift.scope_drift) {
+        result.scope_drift = true;
+        result.out_of_scope_dirs = drift.out_of_scope_dirs;
+        result.out_of_scope_path_count = drift.out_of_scope_path_count;
+      }
+    }
+    return result;
   }
 
-  scanPaths(req: SourceRequest): string[] {
+  scanPaths(req: SourceRequest, options?: ScanPathsOptions): string[] {
+    const includeOutOfScope = options?.includeOutOfScope ?? false;
     let resolvedRoot: string;
     try {
       resolvedRoot = fs.realpathSync.native(req.locator);
@@ -399,14 +420,18 @@ export class LocalDirectoryProvider implements SourceProvider {
         if (lst.isDirectory()) {
           const relDir = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
           if (
-            snapshotScopeDescend(req.snapshot_scope, relDir) &&
+            (includeOutOfScope || snapshotScopeDescend(req.snapshot_scope, relDir)) &&
             mandatoryAllowed(`${relDir}/scope`)
           ) {
             childDirs.push({ name: entry.name, relDir, fullPath });
           }
         } else if (lst.isFile()) {
           const relFile = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-          if (snapshotPathAllowed(req, relFile)) {
+          if (
+            includeOutOfScope
+              ? unscopedPrivacyAllowed(req, relFile)
+              : snapshotPathAllowed(req, relFile)
+          ) {
             walked.push(relFile);
           }
         }
@@ -763,6 +788,15 @@ export class LocalDirectoryProvider implements SourceProvider {
         complete &&
         prev.head !== null;
 
+      const acknowledgedDirs = complete
+        ? hasAllowlistScope(req)
+          ? computeOutOfScopeBoundaryDirs(
+              this.scanPaths(req, { includeOutOfScope: true }),
+              req,
+            ).boundaryDirs
+          : []
+        : prev.acknowledged_out_of_scope_dirs;
+
       const cursor = SourceCursorSchema.parse({
         fingerprint: prev.fingerprint,
         head: complete ? revision : prev.head,
@@ -772,6 +806,7 @@ export class LocalDirectoryProvider implements SourceProvider {
         inventory,
         baseline: complete ? {} : baseline,
         skipped,
+        acknowledged_out_of_scope_dirs: acknowledgedDirs,
         file_stats: fileStats,
         observed_at: utcNow(),
         first_activity_at: firstAt,

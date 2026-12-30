@@ -1709,3 +1709,73 @@ test("structured stderr logs emitted on degraded/fallback and completion boundar
   assert.ok(actions.has("github_snapshot_completed"));
   assert.ok(actions.has("github_repo_not_public"));
 });
+
+test("GitHub checkUpdates detects scope_drift outside include_paths with anti-nagging and includeOutOfScope scan", async () => {
+  const api = new FakeGitHub();
+  let hasTsDir = false;
+  api.customHandler = (reqPath, params, orig) => {
+    if (reqPath.includes("/compare/")) {
+      return apiResp({
+        status: "ahead",
+        total_commits: 1,
+        files: hasTsDir
+          ? [{ filename: "packages/mcp-ts/server.ts", status: "added" }]
+          : [{ filename: "main.py", status: "modified" }],
+      });
+    }
+    if (reqPath.includes("/git/trees/")) {
+      const tree: Array<Record<string, unknown>> = [
+        { path: "main.py", mode: "100644", type: "blob", sha: "blob-main-1", size: 20 },
+        { path: ".env", mode: "100644", type: "blob", sha: "blob-env", size: 10 },
+      ];
+      if (hasTsDir) {
+        tree.push({
+          path: "packages/mcp-ts/server.ts",
+          mode: "100644",
+          type: "blob",
+          sha: "blob-ts",
+          size: 30,
+        });
+      }
+      return apiResp({ sha: SHA, truncated: false, tree });
+    }
+    return orig(reqPath, params);
+  };
+
+  const snapReq = makeReq({
+    source: SourceRouteSchema.parse({
+      source_id: "code",
+      kind: "github_public",
+      collection_mode: "snapshot",
+      repository_env: "TRACEFOLIO_DEMO_REPO",
+      include_paths: ["**/*.py"],
+    }),
+  });
+  const provider = new GitHubApiProvider(api);
+  const first = await provider.collectSource(snapReq, null);
+  assert.deepEqual(first.cursor.acknowledged_out_of_scope_dirs, []);
+
+  // Migrate: add packages/mcp-ts/server.ts outside **/*.py
+  hasTsDir = true;
+  const drift = await provider.checkUpdates(
+    snapReq,
+    SourceCursorSchema.parse({ ...first.cursor, head: OLDER }),
+  );
+  assert.equal(drift.status, "changed");
+  assert.deepEqual(drift.paths, []);
+  assert.equal(drift.scope_drift, true);
+  assert.deepEqual(drift.out_of_scope_dirs, ["packages"]);
+
+  // scanPaths with includeOutOfScope exposes packages/mcp-ts/server.ts while still blocking .env
+  const unscoped = await provider.scanPaths(snapReq, { includeOutOfScope: true });
+  assert.deepEqual(unscoped, ["main.py", "packages/mcp-ts/server.ts"]);
+
+  // Anti-nagging: once packages is acknowledged, checkUpdates no longer flags scope_drift
+  const ackedCursor = SourceCursorSchema.parse({
+    ...first.cursor,
+    acknowledged_out_of_scope_dirs: ["packages"],
+  });
+  const quiet = await provider.checkUpdates(snapReq, ackedCursor);
+  assert.equal(quiet.status, "unchanged");
+  assert.equal(quiet.scope_drift, undefined);
+});

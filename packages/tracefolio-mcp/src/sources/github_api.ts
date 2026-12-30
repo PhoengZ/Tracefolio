@@ -42,7 +42,13 @@ import type { KeyringBackend } from "../keyring.js";
 import { createLogger } from "../logger.js";
 import { pathAllowed } from "../privacy.js";
 import {
+  computeOutOfScopeBoundaryDirs,
+  evaluateScopeDrift,
+  explicitlyExcluded,
+  hasAllowlistScope,
   isPermanentContentError,
+  unscopedPrivacyAllowed,
+  type ScanPathsOptions,
   makeCoverage,
   makeEvidence,
   snapshotPathAllowed,
@@ -929,11 +935,11 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     return [prefix, repo, commitData, commitData.sha];
   }
 
-  private async snapshotTree(
+  private async snapshotTreeWithUnscoped(
     req: SourceRequest,
     prefix: string,
     target: string,
-  ): Promise<[Record<string, string>, string[]]> {
+  ): Promise<[Record<string, string>, string[], string[]]> {
     const limitations: string[] = [];
     const treeData = (
       await this.get(req, `${prefix}/git/trees/${quoteSegment(target)}`, { recursive: "1" })
@@ -945,18 +951,36 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
       throw new TracefolioError("github_tree_truncated", "Operation could not be completed.", 3);
     }
     const treeBlobs: Record<string, string> = {};
+    const unscopedPaths: string[] = [];
     for (const node of treeData.tree) {
       if (!isPlainObject(node)) continue;
       const filePath = typeof node.path === "string" ? node.path : "";
-      if (!filePath || !snapshotPathAllowed(req, filePath)) continue;
+      if (!filePath) continue;
+      const allowedInScope = snapshotPathAllowed(req, filePath);
       if (node.mode === "120000") {
-        limitations.push("symlink_not_followed");
+        if (allowedInScope) {
+          limitations.push("symlink_not_followed");
+        }
         continue;
       }
       if (node.type === "blob" && typeof node.sha === "string") {
-        setOwn(treeBlobs, filePath, node.sha);
+        if (unscopedPrivacyAllowed(req, filePath)) {
+          unscopedPaths.push(filePath);
+        }
+        if (allowedInScope) {
+          setOwn(treeBlobs, filePath, node.sha);
+        }
       }
     }
+    return [treeBlobs, limitations, unscopedPaths];
+  }
+
+  private async snapshotTree(
+    req: SourceRequest,
+    prefix: string,
+    target: string,
+  ): Promise<[Record<string, string>, string[]]> {
+    const [treeBlobs, limitations] = await this.snapshotTreeWithUnscoped(req, prefix, target);
     return [treeBlobs, limitations];
   }
 
@@ -1004,13 +1028,34 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
       return { status: "initial", current_head: current };
     }
     if (current === cursor.head) {
-      return {
+      const result: Record<string, unknown> = {
         status: "unchanged",
         current_head: current,
         commit_count: 0,
         paths: [],
         path_count: 0,
       };
+      if (hasAllowlistScope(req)) {
+        try {
+          const [, , unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, current);
+          const drift = evaluateScopeDrift(
+            unscoped,
+            req,
+            cursor.acknowledged_out_of_scope_dirs,
+            Object.keys(cursor.inventory).length > 0,
+          );
+          if (drift.scope_drift) {
+            result.scope_drift = true;
+            result.out_of_scope_dirs = drift.out_of_scope_dirs;
+            result.out_of_scope_path_count = drift.out_of_scope_path_count;
+          }
+        } catch (err) {
+          if (!(err instanceof TracefolioError && err.code === "github_tree_truncated")) {
+            throw err;
+          }
+        }
+      }
+      return result;
     }
     const data = await this.comparePaths(req, prefix, cursor.head, current);
     if (data.status !== "ahead") {
@@ -1018,18 +1063,32 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     }
     const files = Array.isArray(data.files) ? data.files : [];
     const names = new Set<string>();
+    let sawUnexcludedOutOfScope = false;
+    let sawInScopeRemoval = false;
     for (const item of files) {
       if (!isPlainObject(item)) continue;
       for (const key of ["filename", "previous_filename"] as const) {
         const val = item[key];
-        if (typeof val === "string" && val && snapshotPathAllowed(req, val)) {
-          names.add(val);
+        if (typeof val === "string" && val) {
+          if (snapshotPathAllowed(req, val)) {
+            names.add(val);
+            if (item.status === "removed" || item.status === "renamed") {
+              sawInScopeRemoval = true;
+            }
+          } else if (
+            key === "filename" &&
+            item.status !== "removed" &&
+            unscopedPrivacyAllowed(req, val) &&
+            !explicitlyExcluded(req, val)
+          ) {
+            sawUnexcludedOutOfScope = true;
+          }
         }
       }
     }
     const incomplete = !Array.isArray(data.files) || files.length >= 300;
     const sortedNames = [...names].sort(compareCodePoints);
-    return {
+    const result: Record<string, unknown> = {
       status: "changed",
       current_head: current,
       commit_count: typeof data.total_commits === "number" ? data.total_commits : null,
@@ -1037,6 +1096,33 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
       path_count: incomplete ? null : sortedNames.length,
       truncated: incomplete || sortedNames.length > 200,
     };
+    if (
+      hasAllowlistScope(req) &&
+      (cursor.acknowledged_out_of_scope_dirs === null ||
+        sawUnexcludedOutOfScope ||
+        sawInScopeRemoval ||
+        incomplete)
+    ) {
+      try {
+        const [, , unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, current);
+        const drift = evaluateScopeDrift(
+          unscoped,
+          req,
+          cursor.acknowledged_out_of_scope_dirs,
+          Object.keys(cursor.inventory).length > 0,
+        );
+        if (drift.scope_drift) {
+          result.scope_drift = true;
+          result.out_of_scope_dirs = drift.out_of_scope_dirs;
+          result.out_of_scope_path_count = drift.out_of_scope_path_count;
+        }
+      } catch (err) {
+        if (!(err instanceof TracefolioError && err.code === "github_tree_truncated")) {
+          throw err;
+        }
+      }
+    }
+    return result;
   }
 
   private async incrementalTree(
@@ -1044,37 +1130,42 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     prefix: string,
     previous: SourceCursor,
     target: string,
-  ): Promise<[Record<string, string>, string[]]> {
+  ): Promise<[Record<string, string>, string[], string[] | null, string[]]> {
     if (
       !previous.head ||
       previous.target ||
       Object.keys(previous.inventory).length === 0 ||
       !snapshotScopeEqual(previous.snapshot_scope, req.snapshot_scope)
     ) {
-      return this.snapshotTree(req, prefix, target);
+      const [blobs, lims, unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, target);
+      return [blobs, lims, unscoped, []];
     }
     let data: Record<string, unknown>;
     try {
       data = await this.comparePaths(req, prefix, previous.head, target);
     } catch (error) {
       if (error instanceof TracefolioError && error.code === "github_not_found") {
-        return this.snapshotTree(req, prefix, target);
+        const [blobs, lims, unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, target);
+        return [blobs, lims, unscoped, []];
       }
       throw error;
     }
     const files = data.files;
     if (data.status !== "ahead" || !Array.isArray(files) || files.length >= 300) {
-      return this.snapshotTree(req, prefix, target);
+      const [blobs, lims, unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, target);
+      return [blobs, lims, unscoped, []];
     }
     const blobs: Record<string, string> = copyRecord(previous.inventory);
     const limitations: string[] = [];
+    const deltaOutOfScopePaths: string[] = [];
     // Compare does not provide the file mode. Walk the changed directories
     // only, caching each pinned tree so symlinks cannot turn into content.
     const trees = new Map<string, Map<string, Record<string, unknown>>>();
 
     for (const item of files) {
       if (!isPlainObject(item) || typeof item.filename !== "string") {
-        return this.snapshotTree(req, prefix, target);
+        const [tb, lims, unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, target);
+        return [tb, lims, unscoped, []];
       }
       const filePath = item.filename;
       const oldPath = typeof item.previous_filename === "string" ? item.previous_filename : null;
@@ -1082,6 +1173,13 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         delete blobs[oldPath];
       }
       if (!snapshotPathAllowed(req, filePath)) {
+        if (
+          item.status !== "removed" &&
+          unscopedPrivacyAllowed(req, filePath) &&
+          !explicitlyExcluded(req, filePath)
+        ) {
+          deltaOutOfScopePaths.push(filePath);
+        }
         continue;
       }
       if (item.status === "removed") {
@@ -1096,7 +1194,8 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
           const treeResp = (await this.get(req, `${prefix}/git/trees/${quoteSegment(safeTree)}`))
             .data;
           if (!isPlainObject(treeResp) || treeResp.truncated || !Array.isArray(treeResp.tree)) {
-            return this.snapshotTree(req, prefix, target);
+            const [tb, lims, unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, target);
+            return [tb, lims, unscoped, []];
           }
           const byPath = new Map<string, Record<string, unknown>>();
           for (const node of treeResp.tree) {
@@ -1108,7 +1207,8 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
         }
         entry = trees.get(tree)?.get(part);
         if (!entry || typeof entry.sha !== "string") {
-          return this.snapshotTree(req, prefix, target);
+          const [tb, lims, unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, target);
+          return [tb, lims, unscoped, []];
         }
         tree = entry.sha;
       }
@@ -1118,14 +1218,19 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
       } else if (entry?.type === "blob") {
         setOwn(blobs, filePath, tree);
       } else {
-        return this.snapshotTree(req, prefix, target);
+        const [tb, lims, unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, target);
+        return [tb, lims, unscoped, []];
       }
     }
-    return [blobs, limitations];
+    return [blobs, limitations, null, deltaOutOfScopePaths];
   }
 
-  async scanPaths(req: SourceRequest): Promise<string[]> {
+  async scanPaths(req: SourceRequest, options?: ScanPathsOptions): Promise<string[]> {
     const [prefix, , current] = await this.snapshotRef(req);
+    if (options?.includeOutOfScope) {
+      const [, , unscoped] = await this.snapshotTreeWithUnscoped(req, prefix, current);
+      return unscoped.sort(compareCodePoints);
+    }
     const [blobs] = await this.snapshotTree(req, prefix, current);
     return Object.keys(blobs).sort(compareCodePoints);
   }
@@ -1170,7 +1275,8 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     const target = previous.target && previous.pending.length > 0 ? previous.target : current;
     const records: EvidenceRecord[] = [];
     const invalidated: string[] = [];
-    const [treeBlobs, limitations] = await this.incrementalTree(req, prefix, previous, target);
+    const [treeBlobs, limitations, unscopedTreePaths, deltaOutOfScopePaths] =
+      await this.incrementalTree(req, prefix, previous, target);
 
     let baseline: Record<string, string> =
       previous.target === target && previous.pending.length > 0
@@ -1328,6 +1434,27 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
     limitations.push(...sortedUnique(Object.values(skipped)));
     const complete = pending.length === 0 && limitations.length === 0 && current === target;
     const [firstAt, lastAt, activitySrc] = this.activityBounds(repo, commitData, previous);
+    let acknowledgedDirs: string[] | null = previous.acknowledged_out_of_scope_dirs;
+    if (pending.length === 0) {
+      if (!hasAllowlistScope(req)) {
+        acknowledgedDirs = [];
+      } else if (unscopedTreePaths !== null) {
+        acknowledgedDirs = computeOutOfScopeBoundaryDirs(unscopedTreePaths, req).boundaryDirs;
+      } else if (previous.acknowledged_out_of_scope_dirs !== null) {
+        if (deltaOutOfScopePaths.length > 0) {
+          const addedBoundaries = computeOutOfScopeBoundaryDirs(
+            [...Object.keys(treeBlobs), ...deltaOutOfScopePaths],
+            req,
+          ).boundaryDirs;
+          acknowledgedDirs = sortedUnique([
+            ...previous.acknowledged_out_of_scope_dirs,
+            ...addedBoundaries,
+          ]);
+        } else {
+          acknowledgedDirs = [...previous.acknowledged_out_of_scope_dirs];
+        }
+      }
+    }
     const cursor = SourceCursorSchema.parse({
       fingerprint: previous.fingerprint,
       head: pending.length > 0 ? previous.head : target,
@@ -1336,6 +1463,7 @@ export class GitHubApiProvider implements SourceProvider, GitHubAuthorshipProvid
       inventory,
       baseline: pending.length > 0 ? baseline : {},
       skipped,
+      acknowledged_out_of_scope_dirs: acknowledgedDirs,
       authorship_head: authorshipHead,
       authorship_mode: authorshipMode,
       path_attributions: pathAttributions,

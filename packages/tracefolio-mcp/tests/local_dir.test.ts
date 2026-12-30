@@ -1025,3 +1025,44 @@ test("collectSource safely handles __proto__ and Object.prototype property names
     assert.equal(({} as Record<string, unknown>).polluted, undefined);
   });
 });
+
+test("local_directory detects out-of-scope migration drift, honors anti-nagging, and blocks secrets in includeOutOfScope scan", async () => {
+  await withTempDir(async (root) => {
+    fs.mkdirSync(path.join(root, "src", "py"), { recursive: true });
+    fs.mkdirSync(path.join(root, "node_modules", "dep"), { recursive: true });
+    fs.writeFileSync(path.join(root, "src", "py", "app.py"), "x = 1\n", "utf8");
+    fs.writeFileSync(path.join(root, ".env"), "API_KEY=secret\n", "utf8");
+    fs.writeFileSync(path.join(root, "node_modules", "dep", "index.js"), "module.exports={}\n", "utf8");
+
+    const provider = new LocalDirectoryProvider();
+    const req = makeRequest(root, {
+      collectionMode: "snapshot",
+      includePaths: ["**"],
+      includeDirs: ["src/py"],
+    });
+
+    const first = await provider.collectSource(req, null);
+    assert.deepEqual(first.cursor.acknowledged_out_of_scope_dirs, []);
+
+    // Create new TS directory outside include_dirs without touching src/py/app.py
+    fs.mkdirSync(path.join(root, "packages", "ts-app"), { recursive: true });
+    fs.writeFileSync(path.join(root, "packages", "ts-app", "server.ts"), "export const v = 1;\n", "utf8");
+
+    const drift = provider.checkUpdates(req, first.cursor);
+    assert.equal(drift.status, "unchanged");
+    assert.equal(drift.scope_drift, true);
+    assert.deepEqual(drift.out_of_scope_dirs, ["packages"]);
+    assert.equal(drift.out_of_scope_path_count, 1);
+
+    // includeOutOfScope scan sees new TS file while blocking .env and node_modules
+    const unscoped = provider.scanPaths(req, { includeOutOfScope: true });
+    assert.deepEqual(unscoped, ["packages/ts-app/server.ts", "src/py/app.py"]);
+
+    // Anti-nagging: after collecting (acknowledging packages), adding another file under packages does not re-trigger drift
+    const second = await provider.collectSource(req, first.cursor);
+    assert.deepEqual(second.cursor.acknowledged_out_of_scope_dirs, ["packages"]);
+    fs.writeFileSync(path.join(root, "packages", "ts-app", "extra.ts"), "export const v = 2;\n", "utf8");
+    const quiet = provider.checkUpdates(req, second.cursor);
+    assert.equal(quiet.scope_drift, undefined);
+  });
+});
