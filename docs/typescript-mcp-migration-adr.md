@@ -1,7 +1,7 @@
 # ADR-001: การย้าย Tracefolio MCP Server สู่ TypeScript/Node.js Single-File Bundle (แนวทาง A), การประเมินความเสี่ยง และแผน Hybrid Migration
 
-- **สถานะ (Status):** Accepted (ตัดสินใจเลือกแนวทาง A — อยู่ในขั้นวางแผนและประเมินความเสี่ยงก่อนเริ่ม Implement)
-- **วันที่ (Date):** 2026-12-29
+- **สถานะ (Status):** Completed & Cut Over (เผยแพร่ `@phaolap/tracefolio-mcp@0.3.1` ผ่าน npm OIDC Trusted Publishing + SLSA Provenance, ย้าย manifests เป็น `npx -y @phaolap/tracefolio-mcp`, เก็บ Python legacy ไว้ที่ git tag `v0.2.5-python-final` และลบโค้ด Python legacy ออกจาก `main` แล้ว)
+- **วันที่ (Date):** 2026-12-29 (Completed 2026-12-30)
 - **ผู้ตัดสินใจ (Decision Owner):** Project Owner
 - **ขอบเขต (Scope):** MCP Server Runtime ([src/tracefolio/mcp_server.py](../src/tracefolio/mcp_server.py)), Plugin Distribution Manifests ([.mcp.json](../.mcp.json), [mcp.json](../mcp.json), [mcp_config.json](../mcp_config.json)), และความเข้ากันได้ของข้อมูลผู้ใช้ใน `~/.tracefolio/`
 

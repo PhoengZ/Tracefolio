@@ -44,8 +44,6 @@ import {
 import {
   createHybridRouter,
   VALID_TOOL_NAMES,
-  type EngineMode,
-  type PythonInvoker,
   type ToolHandler,
 } from "./hybrid_router.js";
 import { createPacket, extendPacket } from "./investigation.js";
@@ -95,10 +93,7 @@ export interface CreateServerOptions {
   readonly openBrowserFn?: (url: string) => boolean;
   readonly resumeRunner?: RenderCvRunner;
   readonly providers?: Partial<Record<string, SourceProvider>> | null;
-  readonly engine?: EngineMode;
-  readonly shadowVerify?: boolean;
-  readonly pythonInvoker?: PythonInvoker;
-  readonly hybridPythonTools?: ReadonlySet<string>;
+  readonly handlerOverrides?: Readonly<Partial<Record<string, ToolHandler>>>;
   readonly env?: NodeJS.ProcessEnv;
   readonly logSink?: LogSink;
 }
@@ -644,11 +639,7 @@ export function createTracefolioServer(
   };
 
   const router = createHybridRouter(handlers, {
-    engine: options.engine,
-    shadowVerify: options.shadowVerify,
-    pythonInvoker: options.pythonInvoker,
-    hybridPythonTools: options.hybridPythonTools,
-    home: options.home,
+    handlerOverrides: options.handlerOverrides,
     env: options.env,
     logSink: options.logSink,
   });
