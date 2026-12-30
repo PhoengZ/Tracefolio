@@ -384,12 +384,13 @@ test("createHybridRouter routes ts, python, hybrid, and read-only shadowVerify s
   );
 
   // invokePythonSidecar rejects empty, whitespace, and control-char pythonBin
-  for (const badBin of ["", "   ", "python\n", "python\r", "python\0"]) {
+  for (const badBin of ["", "   ", "python\n", "python\r", "\npython", "python\0foo", "python\nfoo"]) {
     await assert.rejects(
       () => invokePythonSidecar("portfolio_status", {}, { pythonBin: badBin }),
       (err: unknown) =>
         err instanceof TracefolioError &&
         err.code === "python_sidecar_failed" &&
+        err.safeMessage === "Invalid Python binary configuration." &&
         err.exitCode === 4,
     );
   }
