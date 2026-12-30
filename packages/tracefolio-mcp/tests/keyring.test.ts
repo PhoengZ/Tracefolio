@@ -316,7 +316,9 @@ test("MacOSKeyringBackend handles not-found, ACL fail-fast timeout, and rejects 
     runner: () => ({
       status: 0,
       stdout: "",
-      stderr: "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n",
+      stderr:
+        "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n" +
+        "delete-generic-password: -25300\n",
     }),
   });
   assert.equal(notFoundKr.getPassword("svc", "missing"), null);
